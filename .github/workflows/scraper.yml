@@ -1,0 +1,273 @@
+# ©️ Asmahri Abderrahman 2026. All rights reserved.
+#
+# Structured-feed scraper (v6.64.15) — the GitHub-hosted ingestion lane.
+#
+# WHY THIS RUNS ON GITHUB, not Cloudflare: PUBLIC repos get UNLIMITED
+# Actions minutes. This workflow fetches every job feed, maps rows to the
+# site schema (zero AI for JSON/ATS sources) and POSTs finished batches
+# to the site's structured ingest lane — the edge spends ONE request per
+# 50-job batch instead of ~50 subrequests + AI chains per cron cycle.
+# The optional Workers-AI polish (messy descriptions only) calls the
+# REST API directly, so it never touches the Workers request wall.
+#
+# SCHEDULE: every 30 minutes — THIS repo is the cron lane (unlimited
+# Actions minutes on public repos; the private source repo keeps a
+# manual-only copy). Runs are idempotent (url dedupe + the API-side
+# UNIQUE contract), so a skipped/failed run just re-ships next time.
+#
+# REQUIRED repo variable (Settings → Secrets and variables → Actions →
+# Variables): SITE_URL = the site's origin (https://… — with or without a
+# trailing slash; every lane normalizes it) — this public copy carries NO
+# default URL on purpose.
+#
+# SECRETS (repo Settings → Secrets and variables → Actions):
+#   INGEST_SECRET  — REQUIRED. Same value as the site's INGEST_SECRET
+#                    (Cloudflare Pages env var, or the admin panel field —
+#                    the env var wins; set at least one).
+#   CRON_SECRET    — REQUIRED for the sync lane. Same value as the site's.
+#   CF_ACCOUNT_ID  — optional. Cloudflare account id, for AI polish.
+#   CF_API_TOKEN   — optional. Workers AI REST token (AI polish).
+#   CF_MODEL       — optional. Pin a polish model (default
+#                    llama-3.3-70b-instruct-fp8-fast + a fallback chain;
+#                    410/404 answers retire a model for the run).
+#   SITE_URL       — REQUIRED variable in this repo (no default here).
+#
+# THE SYNC LANE: this workflow ALSO knocks /api/cron?action=sb-sync
+# (Bearer CRON_SECRET) after shipping batches — the Supabase → D1
+# mirror + maintenance that the retired cron.yml used to trigger. One
+# scheduler, one place. (Keep CRON_SECRET as a repo secret too.)
+#
+# THE DB-PARITY SYNC STEP (v6.64.11): sync/sync_dbs.py runs the jobs-table
+# parity pass DIRECTLY (Supabase REST + the D1 REST batch endpoint) —
+# no Worker subrequest wall, no 60s clock, one HTTP call per 250-row
+# batch — and commits sync/status.json so the README badge answers
+# "are the two databases in sync?" from the repo itself. The worker's
+# sb-sync knock stays (its incremental lanes are the minute-scale
+# self-heal); this step is the headroom + the visibility. SECRETS it
+# needs (besides the ones below): SUPABASE_URL, SUPABASE_SERVICE_KEY,
+# D1_ACCOUNT_ID, D1_DATABASE_ID, CF_D1_TOKEN (D1 Write permission).
+
+name: Scraper
+
+on:
+  schedule:
+    # :00/:30 are the two most congested cron minutes on GitHub Actions —
+    # scheduled runs get delayed or silently DROPPED there under load
+    # (evidence: 9 runs so far, all manual, zero scheduled fires across
+    # 4+ h of those slots). 17/47 = same 30-min cadence (48 runs/day),
+    # off-peak minutes. Cron is UTC; fires on the default branch only.
+    # v6.35.1 — moved off 13/43: the documented schedule-re-registration
+    # nudge (GitHub documents that schedules registered by a deprovisioned
+    # actor stop firing while manual dispatch keeps working; a cron change
+    # committed by an active account with write access re-registers it).
+    - cron: "17,47 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  # The overlap guard: a still-running predecessor is never cancelled
+  # (cancel-in-progress: false). GitHub holds AT MOST ONE pending run per
+  # group — a newer pending run REPLACES the older pending one. (v6.35.1:
+  # the old comment wrongly claimed an unlimited queue. `queue: max`
+  # exists but is deliberately NOT used — backlogging up to 100 full
+  # rescans would burn AI credits on already-stored rows. Runs are
+  # idempotent (url dedupe + the API-side UNIQUE contract), so a replaced
+  # pending run costs nothing: the next slot rescans the same feeds.)
+  group: scraper
+  cancel-in-progress: false
+
+permissions:
+  # v6.64.11 — contents:write lets the status-publish step commit
+  # sync/status.json with the built-in GITHUB_TOKEN (no personal token
+  # needed). Read-only steps (checkout, scrape, sync) are unaffected.
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (v6.37.2 — node24; retires the Node-20 deprecation warning)
+        with:
+          persist-credentials: false # v6.35.1 — the scraper never pushes; no token in git config
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (v6.37.2 — node24)
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scraper/requirements.txt
+
+      - name: Install
+        run: pip install -r scraper/requirements.txt
+
+      - name: Scrape feeds and ship batches
+        # v6.34.0: the source list + the AI key pool come from the site's
+        # config channel (GET /api/ingest?config=1) — the dashboard's own
+        # Data Sources list and AI Center keys. CF_* stays as the polish
+        # FALLBACK. The optional knobs cap the AI phase; SCRAPER_SEED pins
+        # the run's random feed order for reproducible tests.
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_MODEL: ${{ vars.CF_MODEL }}
+          ENRICH_LIMIT: ${{ vars.ENRICH_LIMIT }}
+          POLISH_LIMIT: ${{ vars.POLISH_LIMIT }}
+          AI_BUDGET_S: ${{ vars.AI_BUDGET_S }}
+          SCRAPER_SEED: ${{ vars.SCRAPER_SEED }}
+        run: python scraper/scraper.py
+
+      - name: Sync lane (Supabase → D1 mirror + maintenance)
+        # v6.35.1 — external-audit hardening: `if: always()` so a failed
+        # scrape still triggers maintenance (the site's own cron-driver
+        # also fires sb-sync every ≤15 min — this knock is a nudge, not
+        # the only path); the URL is trailing-slash-normalized (SITE_URL
+        # was documented as an origin WITH a slash); a missing CRON_SECRET
+        # fails loud BEFORE the call; the response body is VALIDATED
+        # (200 must carry ok:true — the endpoint's actual contract, see
+        # cron.js handleCronTrigger) and only a sanitized verdict prints
+        # (never the raw body — these are PUBLIC Actions logs).
+        if: always()
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          base="${SITE_URL:?set the SITE_URL repo variable}"
+          base="${base%/}"
+          : "${CRON_SECRET:?set the CRON_SECRET repository secret}"
+          url="${base}/api/cron?action=sb-sync"
+          echo "→ $url"
+          # v6.37.2 — browser UA on the probe: Bot Fight Mode challenges
+          # the curl-default UA with an HTML 403 interstitial, which the
+          # old 403 arm mislabeled as a CRON_SECRET mismatch (same bug
+          # class deploy_check.sh fixed on the private side).
+          ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          code="$(curl -sS --max-time 120 -o /tmp/sync.json -w '%{http_code}' \
+                       -A "$ua" -H "Authorization: Bearer ${CRON_SECRET}" \
+                       "$url")"
+          ok="$(python3 -c 'import json
+          try:
+              d = json.load(open("/tmp/sync.json"))
+              print("yes" if (d.get("ok") or d.get("success")) else "no")
+          except Exception:
+              print("unparseable")')"
+          case "$code" in
+            200) if [ "$ok" = "yes" ]; then
+                   echo "sync lane ok (200, body confirms ok:true)"
+                 else
+                   echo "sync lane answered 200 WITHOUT ok:true (${ok})"
+                   exit 1
+                 fi ;;
+            202) echo "sync lane accepted (202 — run_active/background)" ;;
+            403) # v6.37.2 — a real auth rejection answers JSON
+                 # ({"ok":false,"error":…}); a Bot Fight Mode challenge
+                 # answers an HTML interstitial. Label them truthfully.
+                 if [ "$(head -c 1 /tmp/sync.json 2>/dev/null)" = "{" ]; then
+                   echo "CRON_SECRET mismatch (403, JSON auth reject)"; exit 1
+                 else
+                   echo "403 challenge (HTML body — Bot Fight Mode/WAF, NOT a secret mismatch)"; exit 1
+                 fi ;;
+            *)   echo "Unexpected HTTP ${code} from sb-sync"; exit 1 ;;
+          esac
+
+      - name: Tables sync lane (all-table backfill + reverse trickle)
+        # v6.37.3 — belt-and-braces for action=sb-tables, the ONLY lane
+        # that syncs ingestion_logs / job_vecs / view_dedup / visitors
+        # both ways (the starved phases 7-8 of the sb-sync engine). The
+        # sb-sync knock above already re-dispatches it internally
+        # (cron.js, with SELF_KNOCK_UA since v6.37.3) — this direct knock
+        # is the durable second door: its own invocation, its own fresh
+        # subrequest budget (the v6.34.5 doctrine), and no dependency on a
+        # UA-heuristic passing at the edge. Same response contract as the
+        # sync lane.
+        if: always()
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          base="${SITE_URL:?set the SITE_URL repo variable}"
+          base="${base%/}"
+          : "${CRON_SECRET:?set the CRON_SECRET repository secret}"
+          url="${base}/api/cron?action=sb-tables"
+          echo "→ $url"
+          ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          code="$(curl -sS --max-time 120 -o /tmp/tables.json -w '%{http_code}' \
+                       -A "$ua" -H "Authorization: Bearer ${CRON_SECRET}" \
+                       "$url")"
+          ok="$(python3 -c 'import json
+          try:
+              d = json.load(open("/tmp/tables.json"))
+              print("yes" if (d.get("ok") or d.get("success")) else "no")
+          except Exception:
+              print("unparseable")')"
+          case "$code" in
+            200) if [ "$ok" = "yes" ]; then
+                   echo "tables lane ok (200, body confirms ok:true)"
+                 else
+                   echo "tables lane answered 200 WITHOUT ok:true (${ok})"
+                   exit 1
+                 fi ;;
+            202) echo "tables lane accepted (202 — run_active/background)" ;;
+            403) if [ "$(head -c 1 /tmp/tables.json 2>/dev/null)" = "{" ]; then
+                   echo "CRON_SECRET mismatch (403, JSON auth reject)"; exit 1
+                 else
+                   echo "403 challenge (HTML body — Bot Fight Mode/WAF, NOT a secret mismatch)"; exit 1
+                 fi ;;
+            *)   echo "Unexpected HTTP ${code} from sb-tables"; exit 1 ;;
+          esac
+
+      - name: DB parity sync (jobs — direct Supabase ↔ D1, status.json)
+        # v6.64.11 — the heavy parity pass leaves the Worker. Same flags,
+        # same conflict keys as the site's own lanes; runs with no
+        # subrequest wall and no 60s clock. `if: always()` — a failed
+        # scrape must not block parity. Missing secrets SKIP the step
+        # (soft-degrade: the worker's sb-sync lane still covers it) —
+        # the secrets guard answers 0 only when SUPABASE_SERVICE_KEY is
+        # absent, which is exactly the not-yet-configured state.
+        if: always() && env.SUPABASE_SERVICE_KEY != ''
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          D1_ACCOUNT_ID: ${{ secrets.D1_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          CF_D1_TOKEN: ${{ secrets.CF_D1_TOKEN }}
+          SYNC_DRY_RUN: ${{ vars.SYNC_DRY_RUN }}
+          SYNC_BATCH: ${{ vars.SYNC_BATCH }}
+        run: python sync/sync_dbs.py
+
+      - name: Publish sync status (badge + history)
+        # sync/status.json is the DB-status beacon: the README badge
+        # (img.shields.io/endpoint over the raw file) reads it, and the
+        # commit trail gives a per-run history. Only the status file is
+        # ever committed (the scrape never writes code). Uses the
+        # workflow's built-in GITHUB_TOKEN — no personal token to mint.
+        # A failure in the sync step above still publishes its verdict —
+        # the badge must show the truth, not the hope.
+        # v6.64.15 (external-audit finding 2): the guard used to read
+        # env.SUPABASE_SERVICE_KEY — but that variable is declared in the
+        # DB-parity step's OWN env block, and a step's if-condition only
+        # sees workflow/job/own-step env, never a PREVIOUS step's env.
+        # The condition was therefore always false and the status step
+        # never ran (status.json was never committed — the badge would
+        # have stayed stale forever). plain always() + the file-existence
+        # guard in the script below is the honest shape: a skipped sync
+        # prints "no status.json" and exits green.
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f sync/status.json ]; then
+            echo "no status.json — sync step did not run"; exit 0
+          fi
+          verdict="$(python3 -c 'import json; d=json.load(open("sync/status.json")); print(("ok" if d.get("ok") else "fail") + ("|in_sync" if d.get("in_sync") else ""))')"
+          echo "verdict: ${verdict}"
+          git config user.name "db-sync-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git add sync/status.json
+          if git diff --cached --quiet; then
+            echo "status unchanged — nothing to commit"
+          else
+            git commit -q -m "db-sync: ${verdict} ($(date -u +%Y-%m-%dT%H:%MZ))"
+            git push origin HEAD:main
+          fi

@@ -1,0 +1,10 @@
+requests==2.34.2  # v6.35.1 — external audit: pinned (was >=2.31; identical commits could install different versions)
+# v6.64.15 — external audit: the transitive deps ride pinned too (same
+# class as the requests pin: without pins, identical commits could resolve
+# different urllib3/charset-normalizer builds — and the pinned-DNS adapter
+# depends on the HTTPSConnectionPool server_hostname/assert_hostname
+# contract, which a drifting urllib3 could change under us).
+urllib3==2.6.3
+charset-normalizer==3.4.7
+idna==3.11
+certifi==2026.2.25
