@@ -61,7 +61,11 @@ concurrency:
 jobs:
   trim:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # v1.1.0 headroom: the first full sweep (11,249 rows, 3,672 fixes) ran
+    # 16m56s of a 25-min budget while the table grows ~1.5k rows/day — the
+    # nightly run would have started timing out within days. 60 min keeps
+    # the sweep safe past a ~40k-row table (public repo: minutes are free).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
