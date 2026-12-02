@@ -1,0 +1,88 @@
+name: Daily trim
+
+# gjg-public — the daily off-Cloudflare fix for truncated job posts.
+# Same doctrine as scraper.yml: PUBLIC repos get unlimited Actions
+# minutes, so the batch work that cannot fit a ~30s Workers request runs
+# here against the Supabase Postgres the site reads first.
+#
+# WHAT IT DOES: scans every live auto-scraped post with the site's own
+# truncation signatures (ported verbatim from functions/api/_lib/
+# revise.js), fixes the incomplete ones by cutting back to the last
+# complete sentence, preserves every original once in job_revisions,
+# and reports. Employer-published and hidden rows are never touched.
+#
+# SCHEDULE: 03:17 UTC daily (offset from the scraper's cadence and from
+# the top-of-hour cron congestion). Runs are idempotent.
+#
+# SECRETS (repo Settings → Secrets and variables → Actions):
+#   SUPABASE_URL         — the project REST base (https://xxxx.supabase.co)
+#   SUPABASE_SERVICE_KEY — the service_role secret key (production
+#                          authority; treat like a root credential)
+#   OPENAI_API_KEY       — optional, MODE=ai only (any OpenAI-compatible
+#                          provider; add OPENAI_BASE_URL + AI_MODEL too)
+#
+# The battery (job-trimmer/test_trim.py) runs BEFORE any data access —
+# the ported rules must stay green or the job stops.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (assess + report, write nothing)"
+        type: boolean
+        default: false
+      mode:
+        description: "Fix mode"
+        type: choice
+        default: trim
+        options:
+          - trim
+          - ai
+      max_rows:
+        description: "Row cap for this run"
+        default: "3000"
+
+permissions: {}
+
+concurrency:
+  group: trim-jobs
+  cancel-in-progress: false
+
+jobs:
+  trim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r job-trimmer/requirements.txt
+
+      - name: Run the battery first (the ported rules must stay green)
+        run: python job-trimmer/test_trim.py
+
+      - name: Trim truncated job posts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          MODE: ${{ github.event.inputs.mode || 'trim' }}
+          DRY_RUN: ${{ (github.event.inputs.dry_run == 'true' || github.event.inputs.dry_run == true) && '1' || '0' }}
+          MAX_ROWS: ${{ github.event.inputs.max_rows || '3000' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
+        run: python job-trimmer/trim_jobs.py
+
+      - name: Upload the run report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-report-${{ github.run_id }}
+          path: run-report.json
+          if-no-files-found: ignore

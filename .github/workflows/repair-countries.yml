@@ -1,0 +1,49 @@
+name: Repair job countries
+
+# gjg-public — the manual one-shot data repair for the Google-for-Jobs
+# location truth round (site v6.73.0): live auto-scraped rows whose
+# country is 'Worldwide' while their location is an exact country alias
+# or city the site's own resolution maps to a real country (the
+# generated maps in job-trimmer/fix_countries.py carry the site's
+# COUNTRY_ALIASES + CITY_TO_COUNTRY at v6.73.0).
+#
+# Surgical by construction: exact normalized match only, no fuzzy
+# guesses, employer-published and hidden rows never touched, and the
+# default is a DRY RUN — untick it only after reading the proposal.
+#
+# SECRETS: same as daily-trim.yml (SUPABASE_URL, SUPABASE_SERVICE_KEY).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (list the proposed fixes, write nothing)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: repair-countries
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r job-trimmer/requirements.txt
+
+      - name: Repair resolvable Worldwide countries
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          DRY_RUN: ${{ (github.event.inputs.dry_run == 'true' || github.event.inputs.dry_run == true) && '1' || '0' }}
+        run: python job-trimmer/fix_countries.py
