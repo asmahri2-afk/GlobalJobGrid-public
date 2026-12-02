@@ -5,11 +5,14 @@ name: Daily trim
 # minutes, so the batch work that cannot fit a ~30s Workers request runs
 # here against the Supabase Postgres the site reads first.
 #
-# WHAT IT DOES: scans every live auto-scraped post with the site's own
+# WHAT IT DOES: sweeps the live auto-scraped posts with the site's own
 # truncation signatures (ported verbatim from functions/api/_lib/
 # revise.js), fixes the incomplete ones by cutting back to the last
 # complete sentence, preserves every original once in job_revisions,
 # and reports. Employer-published and hidden rows are never touched.
+# v1.1.0: the scan position persists in trim_state (schema.sql) and
+# wraps after the last row — the default cap (15000) covers the whole
+# table, so the dashboard's incomplete count and this run converge.
 #
 # SCHEDULE: 03:17 UTC daily (offset from the scraper's cadence and from
 # the top-of-hour cron congestion). Runs are idempotent.
@@ -18,8 +21,10 @@ name: Daily trim
 #   SUPABASE_URL         — the project REST base (https://xxxx.supabase.co)
 #   SUPABASE_SERVICE_KEY — the service_role secret key (production
 #                          authority; treat like a root credential)
-#   OPENAI_API_KEY       — optional, MODE=ai only (any OpenAI-compatible
-#                          provider; add OPENAI_BASE_URL + AI_MODEL too)
+#   OPENAI_API_KEY       — REQUIRED for MODE=ai (any OpenAI-compatible
+#                          provider; add OPENAI_BASE_URL + AI_MODEL too).
+#                          Without it the job FAILS the pre-flight below
+#                          instead of silently degrading to trim (v1.1.0).
 #
 # The battery (job-trimmer/test_trim.py) runs BEFORE any data access —
 # the ported rules must stay green or the job stops.
@@ -41,8 +46,11 @@ on:
           - trim
           - ai
       max_rows:
-        description: "Row cap for this run"
-        default: "3000"
+        description: "Row cap for this run (default: full table)"
+        default: "15000"
+      max_ai_per_run:
+        description: "Model-call budget when mode=ai"
+        default: "250"
 
 permissions: {}
 
@@ -67,13 +75,27 @@ jobs:
       - name: Run the battery first (the ported rules must stay green)
         run: python job-trimmer/test_trim.py
 
+      # v1.1.0 — fail FAST when the run was explicitly asked to use AI
+      # but the key secret is absent: a silent degrade to trim produced
+      # "ai 0" runs with no visible reason (the v1.0.0 incident).
+      - name: AI-mode pre-flight (the key must exist when mode=ai)
+        env:
+          MODE: ${{ github.event.inputs.mode || 'trim' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ "$MODE" = "ai" ] && [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::MODE=ai requires the OPENAI_API_KEY secret (Settings → Secrets and variables → Actions). Set it, or run with mode=trim."
+            exit 1
+          fi
+
       - name: Trim truncated job posts
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           MODE: ${{ github.event.inputs.mode || 'trim' }}
           DRY_RUN: ${{ (github.event.inputs.dry_run == 'true' || github.event.inputs.dry_run == true) && '1' || '0' }}
-          MAX_ROWS: ${{ github.event.inputs.max_rows || '3000' }}
+          MAX_ROWS: ${{ github.event.inputs.max_rows || '15000' }}
+          MAX_AI_PER_RUN: ${{ github.event.inputs.max_ai_per_run || '250' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
           AI_MODEL: ${{ secrets.AI_MODEL }}

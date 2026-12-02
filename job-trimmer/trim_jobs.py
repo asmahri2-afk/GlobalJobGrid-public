@@ -47,10 +47,12 @@ except ImportError:  # pragma: no cover
     print("ERROR: the `requests` package is required — pip install -r requirements.txt", file=sys.stderr)
     raise
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REVISE_JOB_CAP = 2400           # plain-text storage cap, same as the site
 PAGE_SIZE = 500                 # rows fetched per PostgREST page
-DEFAULT_MAX_ROWS = 3000         # safety cap per run
+DEFAULT_MAX_ROWS = 15000        # full-table per run (v1.1.0: the 3000 cap
+                                # left everything past id 3000 unseen while
+                                # the report claimed "the next run continues")
 AI_TIMEOUT_S = 90               # per-request timeout for the AI provider
 HTTP_TIMEOUT_S = 30             # per-request timeout for PostgREST
 HTTP_RETRIES = 3                # retries on 429/5xx, exponential backoff
@@ -439,6 +441,28 @@ class Postgrest:
                 time.sleep(1.5 * (attempt + 1))
         return 0, 0
 
+    def upsert_merge(self, table: str, row: dict, unique: str) -> int:
+        """INSERT … ON CONFLICT DO UPDATE (Prefer resolution=merge-duplicates).
+        Used by the durable scan cursor (trim_state) — the once-only
+        contract of job_revisions does NOT apply there: the cursor row must
+        UPDATE on every run. Returns the HTTP status (0 = network failure)."""
+        url = self.base + "/rest/v1/" + table
+        headers = {"Prefer": "resolution=merge-duplicates,unique=%s" % unique}
+        if self.dry_run:
+            return 204
+        for attempt in range(HTTP_RETRIES):
+            try:
+                r = self.session.post(url, json=row, headers=headers, timeout=HTTP_TIMEOUT_S)
+                if r.status_code in (200, 201, 204):
+                    return r.status_code
+                if r.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                return r.status_code
+            except requests.RequestException:
+                time.sleep(1.5 * (attempt + 1))
+        return 0
+
     def patch_row(self, table: str, match: str, values: dict) -> int:
         """PATCH one row (id=eq.<id>). Returns the HTTP status (0 = network
         failure after retries)."""
@@ -481,6 +505,14 @@ class RunReport:
     dry_run: bool = False
     mode: str = "trim"
     rows_touched_limit: bool = False
+    # v1.1.0 — scan-position + AI-lane honesty fields:
+    ai_configured: bool = False
+    ai_attempts: int = 0       # model calls actually attempted this run
+    degraded: bool = False     # MODE=ai downgraded to trim (no key) — said loudly
+    cursor_start: int = 0      # where this run resumed (trim_state)
+    cursor_next: int = 0       # where the NEXT run resumes (0 = wrapped)
+    wrapped: bool = False      # scan passed the last row → restart at id 0
+    cursor_persisted: bool = True  # False when trim_state is missing → every run restarts at 0
 
     def summary_lines(self) -> list:
         dur = time.time() - self.started_at
@@ -494,9 +526,27 @@ class RunReport:
             "fixed:        %d  (trim %d / ai %d)" % (self.fixed, self.fixed_trim, self.fixed_ai),
             "skipped:      %d too-destructive, %d needs-AI" % (self.skipped_too_destructive, self.needs_ai),
             "write errors: %d" % self.write_errors,
+            "scan:         resumed at id %d → next run starts at id %d%s"
+            % (self.cursor_start, self.cursor_next, " (wrapped past the last row)" if self.wrapped else ""),
         ]
+        if not self.cursor_persisted:
+            lines.append(
+                "WARNING: trim_state is missing in Supabase — the cursor cannot persist; every run"
+            )
+            lines.append(
+                "         restarts at id 0. Run job-trimmer/schema.sql once (README §Files)."
+            )
+        if self.degraded:
+            lines.append(
+                "WARNING: MODE=ai without OPENAI_API_KEY — this run DEGRADED to trim mode; the"
+            )
+            lines.append(
+                "         AI-only rows (code_artifact) and too-destructive rows stay unfixed until the key is set."
+            )
         if self.ai_rejections:
             lines.append("AI rejections: %s" % dict_to_inline(self.ai_rejections))
+        if self.ai_attempts:
+            lines.append("AI attempts:   %d" % self.ai_attempts)
         if self.rows_touched_limit:
             lines.append("NOTE: hit the MAX_ROWS cap — more rows remain; the next run continues (idempotent).")
         lines.append("duration:     %.1fs" % dur)
@@ -536,6 +586,10 @@ def load_cfg() -> dict:
         "ai_key": os.environ.get("OPENAI_API_KEY", "").strip(),
         "ai_base": os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
         "ai_model": os.environ.get("AI_MODEL", "gpt-4o-mini").strip(),
+        # v1.1.0 — hard cap on model calls per run (an unbounded ai run
+        # against thousands of code_artifact rows is a bill, not a fix).
+        # Rows past the budget fall to the trim fallback / next run.
+        "max_ai_per_run": env_int("MAX_AI_PER_RUN", 250),
     }
 
 
@@ -585,11 +639,23 @@ def main() -> int:
         )
         return 1
     if cfg["mode"] == "ai" and not cfg["ai_key"]:
-        print("NOTE: MODE=ai without OPENAI_API_KEY — the run degrades to trim (FALLBACK_TO_TRIM).")
+        # v1.1.0 — say it loudly AND reflect it in the report: the old
+        # run printed one NOTE line, kept reporting mode='ai' in every
+        # summary, and silently executed the trim path — 'ai 0' with no
+        # visible reason.
+        print(
+            "WARNING: MODE=ai without OPENAI_API_KEY — degrading to trim mode.\n"
+            "         code_artifact rows and too-destructive rows will stay unfixed\n"
+            "         until the OPENAI_API_KEY secret is set (Settings → Secrets → Actions).",
+            file=sys.stderr,
+        )
         if not cfg["fallback_to_trim"]:
             print("ERROR: MODE=ai, no key, FALLBACK_TO_TRIM=0 — nothing to do.", file=sys.stderr)
             return 1
         cfg["mode"] = "trim"
+        report.mode = "trim (degraded from ai — no OPENAI_API_KEY)"
+        report.degraded = True
+    report.ai_configured = bool(cfg["ai_key"])
 
     pg = Postgrest(cfg["supabase_url"], cfg["supabase_key"], dry_run=cfg["dry_run"])
     session = requests.Session()
@@ -598,7 +664,21 @@ def main() -> int:
     # The query itself carries the two hard safety rails: hidden=0 (only
     # what the board shows) and posted_by IS NULL (employer posts are
     # human-authored work and are NEVER rewritten).
+    #
+    # v1.1.0 — the durable cursor: every pre-v1.1.0 run restarted at id 0
+    # and stopped at MAX_ROWS, so with a 3k cap on an 11k-row table the
+    # rows past id 3000 were NEVER scanned while the report claimed "the
+    # next run continues". The position now persists in trim_state
+    # (schema.sql) and wraps to 0 after the last row — the daily run
+    # sweeps the whole table, then starts over.
     cursor = 0
+    try:
+        state = pg.get_rows("trim_state", {"select": "k,last_id", "k": "eq.cursor", "limit": 1})
+        if state:
+            cursor = int(state[0].get("last_id") or 0)
+    except RuntimeError:
+        report.cursor_persisted = False  # missing table → restart at 0, say so
+    report.cursor_start = cursor
     rows_seen = 0
     print("scanning (page size %d, cap %d%s)…" % (PAGE_SIZE, cfg["max_rows"], ", DRY RUN" if cfg["dry_run"] else ""))
     while rows_seen < cfg["max_rows"]:
@@ -666,8 +746,15 @@ def main() -> int:
                         report.samples_failed.append({"id": rid, "title": title, "error": res.get("error")})
                 continue
 
-            # mode 'ai'
-            ai = ai_complete(r, plain, reason, cfg, session)
+            # mode 'ai' — v1.1.0: the budget gate. Past MAX_AI_PER_RUN the
+            # row takes the SAME path as any other AI rejection (tallied,
+            # trim fallback when safe, next run continues past the cursor),
+            # so an unbounded ai run can never become an unbounded bill.
+            if report.ai_attempts >= cfg["max_ai_per_run"]:
+                ai = {"error": "budget_exhausted"}
+            else:
+                report.ai_attempts += 1
+                ai = ai_complete(r, plain, reason, cfg, session)
             if ai.get("text"):
                 res = apply_revision(pg, r, ai["text"], mode="ai", provider=cfg["ai_model"], report=report)
                 if res.get("ok"):
@@ -701,6 +788,21 @@ def main() -> int:
     else:
         report.rows_touched_limit = True
 
+    # v1.1.0 — persist the resume position: cap-hit → the last id seen;
+    # natural end → wrapped to 0 (next run sweeps from the top again).
+    report.cursor_next = cursor if report.rows_touched_limit else 0
+    report.wrapped = not report.rows_touched_limit
+    if report.cursor_persisted and not cfg["dry_run"]:
+        st = pg.upsert_merge(
+            "trim_state", {"k": "cursor", "last_id": report.cursor_next, "updated_at": int(time.time() * 1000)}, unique="k"
+        )
+        if st not in (200, 201, 204):
+            print(
+                "WARNING: could not persist the scan cursor (HTTP %s) — the next run restarts at id %d."
+                % (st, report.cursor_start),
+                file=sys.stderr,
+            )
+
     # ── the report ────────────────────────────────────────────────────────
     lines = report.summary_lines()
     print("\n".join(lines))
@@ -721,11 +823,22 @@ def main() -> int:
                 f.write("\n## gjg-job-trimmer v%s — %s%s\n\n" % (VERSION, report.mode, " (dry run)" if report.dry_run else ""))
                 f.write("| metric | count |\n|---|---|\n")
                 f.write("| rows scanned (live, auto-scraped) | %d |\n" % report.scanned)
+                f.write("| scan position | resumed at id %d → next run at id %d%s |\n"
+                        % (report.cursor_start, report.cursor_next, " (wrapped)" if report.wrapped else ""))
                 f.write("| complete | %d |\n" % report.complete)
                 f.write("| incomplete | %d |\n" % report.incomplete)
                 f.write("| fixed | %d (trim %d / ai %d) |\n" % (report.fixed, report.fixed_trim, report.fixed_ai))
                 f.write("| skipped (too destructive / needs AI) | %d / %d |\n" % (report.skipped_too_destructive, report.needs_ai))
                 f.write("| write errors | %d |\n" % report.write_errors)
+                if cfg["mode"] == "ai" and cfg["ai_key"]:
+                    f.write("| AI lane | configured (%s) — %d attempt(s), budget %d/run |\n"
+                            % (cfg["ai_model"], report.ai_attempts, cfg["max_ai_per_run"]))
+                if report.degraded:
+                    f.write("| AI lane | **NOT configured** — MODE=ai degraded to trim; set the OPENAI_API_KEY secret to fix the AI-only rows |\n")
+                if not report.cursor_persisted:
+                    f.write("| scan cursor | **not persisted** — trim_state is missing; run job-trimmer/schema.sql once |\n")
+                if report.ai_rejections:
+                    f.write("\n**AI rejections:** " + ", ".join("`%s` × %d" % kv for kv in sorted(report.ai_rejections.items(), key=lambda kv: -kv[1])) + "\n")
                 if report.by_reason:
                     f.write("\n**Reasons:** " + ", ".join("`%s` × %d" % kv for kv in sorted(report.by_reason.items(), key=lambda kv: -kv[1])) + "\n")
                 if report.samples_fixed:
@@ -755,6 +868,13 @@ def main() -> int:
                     "needs_ai": report.needs_ai,
                     "write_errors": report.write_errors,
                     "ai_rejections": report.ai_rejections,
+                    "ai_configured": report.ai_configured,
+                    "ai_attempts": report.ai_attempts,
+                    "degraded": report.degraded,
+                    "cursor_start": report.cursor_start,
+                    "cursor_next": report.cursor_next,
+                    "wrapped": report.wrapped,
+                    "cursor_persisted": report.cursor_persisted,
                     "samples_fixed": report.samples_fixed,
                     "samples_failed": report.samples_failed,
                     "rows_touched_limit": report.rows_touched_limit,

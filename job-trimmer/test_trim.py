@@ -11,6 +11,7 @@ Run: python3 test_trim.py   (no network, no keys — pure local)
 """
 
 import json
+import io
 import os
 import sys
 import types
@@ -361,8 +362,8 @@ def run_config_suite():
     ):
         cfg = tj.load_cfg()
         # load_cfg answers 'ai' honestly; main() degrades it to trim when
-        # the key is missing and FALLBACK_TO_TRIM is on (the code path:
-        # "MODE=ai without OPENAI_API_KEY — the run degrades to trim").
+        # the key is missing and FALLBACK_TO_TRIM is on (v1.1.0: the report
+        # then says "degraded from ai — no OPENAI_API_KEY", loudly).
         check("G1 MODE=ai parses through, fallback armed, key empty", cfg["mode"] == "ai" and cfg["fallback_to_trim"] is True and cfg["ai_key"] == "")
         # and the hard refusal when the fallback is off:
         with mock.patch.dict(os.environ, {"FALLBACK_TO_TRIM": "0"}):
@@ -376,12 +377,27 @@ def run_config_suite():
         check("G2 DRY_RUN parses 'true', MAX_ROWS parses", cfg["dry_run"] is True and cfg["max_rows"] == 500)
     with mock.patch.dict(os.environ, {"MAX_ROWS": "-5"}):
         check("G3 a negative MAX_ROWS clamps to 1", tj.load_cfg()["max_rows"] == 1)
+    # v1.1.0 — the AI budget knob (default 250, env override honored)
+    check("G5 MAX_AI_PER_RUN parses (the v1.1.0 model-call budget)", tj.load_cfg()["max_ai_per_run"] == 250)
+    with mock.patch.dict(os.environ, {"MAX_AI_PER_RUN": "17"}):
+        check("G5b MAX_AI_PER_RUN env override", tj.load_cfg()["max_ai_per_run"] == 17)
     with mock.patch.dict(os.environ, {}, clear=True):
-        check("G4 defaults: trim mode, no dry run, cap 3000", tj.load_cfg() == {
+        check("G4 defaults: trim mode, no dry run, full-table cap, AI budget 250", tj.load_cfg() == {
             "supabase_url": "", "supabase_key": "", "mode": "trim", "dry_run": False,
             "max_rows": tj.DEFAULT_MAX_ROWS, "fallback_to_trim": True,
             "ai_key": "", "ai_base": "https://api.openai.com/v1", "ai_model": "gpt-4o-mini",
+            "max_ai_per_run": 250,
         })
+    # v1.1.0 — the durable-cursor + honest-AI surfaces
+    schema = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql"), encoding="utf8").read()
+    check("G6 schema.sql ships the trim_state cursor table (CREATE TABLE IF NOT EXISTS)", "CREATE TABLE IF NOT EXISTS trim_state" in schema and "last_id" in schema)
+    rep = tj.RunReport(mode="trim", degraded=True)
+    lines = "\n".join(rep.summary_lines())
+    check("G7 the report says WHERE the run resumed and where the next starts", "resumed at id" in lines and "next run starts at id" in lines)
+    check("G8 a degraded run says so in the summary (MODE=ai without a key)", "DEGRADED to trim" in lines and "OPENAI_API_KEY" in lines)
+    rep2 = tj.RunReport(mode="ai", cursor_persisted=False)
+    lines2 = "\n".join(rep2.summary_lines())
+    check("G9 a missing trim_state table is a WARNING, not silence", "trim_state is missing" in lines2)
 
 
 def main():

@@ -41,7 +41,8 @@ Plus:
 
 - **Every original is preserved once** in the `job_revisions` table (upsert — a later run can never overwrite the true original). To revert a row: `UPDATE jobs SET description = (SELECT orig_description FROM job_revisions WHERE job_id = jobs.id), rich = (SELECT orig_rich FROM job_revisions WHERE job_id = jobs.id) WHERE id = <N>;`
 - **The adequacy floor**: a trim only applies when the survivor is ≥ `max(80, 40%)` of the original — a 2-word survivor is never stored.
-- **`MAX_ROWS` cap** (default 3000) per run; the next run continues by id order (the fix is idempotent — a fixed row no longer matches its truncation signature).
+- **`MAX_ROWS` cap** (default 15000 — the whole table) per run; the scan position persists in the **`trim_state`** table (schema.sql) and wraps to id 0 after the last row, so a capped run resumes exactly where it stopped and nothing goes permanently unseen. (v1.1.0: v1.0.0 restarted at id 0 every run, so with the old 3000 cap on an 11k-row table the rows past id 3000 were never scanned while the report claimed "the next run continues".)
+- **`MAX_AI_PER_RUN` budget** (default 250) — mode=ai can never become an unbounded bill: rows past the budget are tallied `budget_exhausted`, fall back to the deterministic trim when safe, and are picked up by later runs.
 - **`DRY_RUN=1`** assesses and reports exactly what *would* change, writes nothing.
 
 ## One deliberate deviation from the site engine
@@ -64,6 +65,7 @@ here against the Supabase Postgres the site reads first.
 2. **First run — dry**: Actions → *Daily trim* → *Run workflow* → tick **dry run**. Read the step summary: the reason table, what would be fixed, what would be skipped.
 3. **Check `job_revisions` exists** in Supabase (the dry run's report notes it; if missing, run `schema.sql` once in the Supabase SQL editor — fixes work either way, but with the table you keep the audit trail).
 4. **Real run**: *Run workflow* without the dry-run tick, then let the schedule take over: **03:17 UTC daily**.
+5. **If you pick mode=ai**: the workflow FAILS FAST when `OPENAI_API_KEY` is not set (v1.1.0 — v1.0.0 silently degraded to trim and reported "ai 0" with no visible reason). The first `MAX_AI_PER_RUN` (default 250) rows get model fixes; the rest are tallied and picked up next run.
 
 The battery (`python job-trimmer/test_trim.py`) runs as part of every workflow before touching data — the ported rules must stay green.
 
@@ -84,7 +86,8 @@ All through environment variables (the workflow maps its inputs/secrets onto the
 |---|---|---|
 | `MODE` | `trim` | `trim` = deterministic cut (no AI keys needed). `ai` = rewrite via an OpenAI-compatible endpoint with the site's prompt + answer guards, falling back to trim. |
 | `DRY_RUN` | `0` | `1` = report only, zero writes. |
-| `MAX_ROWS` | `3000` | rows scanned per run (id order; resumable by design). |
+| `MAX_ROWS` | `15000` | rows scanned per run (id order; position persists in `trim_state`, wraps after the last row). |
+| `MAX_AI_PER_RUN` | `250` | model-call budget per run (mode=ai only). |
 | `FALLBACK_TO_TRIM` | `1` | in `ai` mode, apply the deterministic cut when the AI answer is rejected/unavailable. |
 | `OPENAI_BASE_URL` | OpenAI | any chat-completions-compatible base URL. |
 | `AI_MODEL` | `gpt-4o-mini` | model name for the provider. |
@@ -105,7 +108,7 @@ A model answer is rejected unless it: is ≥120 chars, contains no code/JSON/key
 
 **Will the site see the changes immediately?** The job detail modal reads the database live; board lists and cached counters refresh on their normal cadence (minutes, not hours). No cache purge is needed.
 
-**What happens on a second run?** Fixed rows no longer match a truncation signature, so they are skipped — the run is idempotent. The audit table's upsert never overwrites the true original.
+**What happens on a second run?** Fixed rows no longer match a truncation signature, so they are skipped — the run is idempotent. The audit table's upsert never overwrites the true original. The scan resumes at the `trim_state` cursor and wraps to id 0 after the last row, so every run sweeps the whole live table (or continues a capped sweep).
 
 **Is it safe to run while the site is live?** Yes: writes are single-row `PATCH`es, the two safety rails (employer/hidden) are in the query itself, and every write is reversible from `job_revisions`.
 
@@ -115,7 +118,7 @@ A model answer is rejected unless it: is ≥120 chars, contains no code/JSON/key
 trim_jobs.py                     the engine (stdlib + requests only)
 test_trim.py                     the battery: 54 checks, runs before every job
 fix_countries.py                 the one-shot country repair (generated maps)
-schema.sql                       job_revisions DDL (only if your DB lacks it)
+schema.sql                       job_revisions + trim_state DDL (only if your DB lacks them)
 requirements.txt                 requests
 ../.github/workflows/daily-trim.yml      the schedule (03:17 UTC) + dispatch
 ../.github/workflows/repair-countries.yml the manual country repair
