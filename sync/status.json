@@ -1,0 +1,24 @@
+{
+  "at": "2026-12-02T04:43:43.183127+00:00",
+  "color": "yellow",
+  "d1_to_sb": {
+    "fetched": 219,
+    "flagged": 219,
+    "written": 219
+  },
+  "dry_run": false,
+  "duration_s": 3.5,
+  "errors": [],
+  "in_sync": false,
+  "label": "db sync",
+  "message": "synced 236",
+  "ok": true,
+  "rows_read": 691,
+  "rows_written": 659,
+  "sb_to_d1": {
+    "fetched": 17,
+    "flagged": 17,
+    "written": 17
+  },
+  "schemaVersion": 1
+}
