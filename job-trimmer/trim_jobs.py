@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover
     print("ERROR: the `requests` package is required — pip install -r requirements.txt", file=sys.stderr)
     raise
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REVISE_JOB_CAP = 2400           # plain-text storage cap, same as the site
 PAGE_SIZE = 500                 # rows fetched per PostgREST page
 DEFAULT_MAX_ROWS = 15000        # full-table per run (v1.1.0: the 3000 cap
@@ -56,6 +56,18 @@ DEFAULT_MAX_ROWS = 15000        # full-table per run (v1.1.0: the 3000 cap
 AI_TIMEOUT_S = 90               # per-request timeout for the AI provider
 HTTP_TIMEOUT_S = 30             # per-request timeout for PostgREST
 HTTP_RETRIES = 3                # retries on 429/5xx, exponential backoff
+
+# v1.2.0 — the Workers-AI lane (scraper parity). Same env names as the
+# scraper workflow (CF_ACCOUNT_ID / CF_API_TOKEN / CF_MODEL), so the CF
+# secrets that already exist in the repo serve BOTH jobs; no OpenAI key
+# is needed. Model chain + 404/410 dead-model retirement mirror the
+# scraper's cf_polish (the 2026-11-24 kimi retirement incident).
+CF_MODEL_CHAIN = [
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/meta/llama-4-scout-17b-16e-instruct",
+    "@cf/meta/llama-3.2-3b-instruct",
+]
+_dead_models: set = set()  # 410/404 answers — retired for this run
 
 # ── the ported text projection (revise.js plainOf + text.js stripTags) ────
 
@@ -347,6 +359,66 @@ def sanitize_revision_output(raw, orig_len) -> dict:
     return {"text": trimmed}
 
 
+def revise_via_ai(job, plain, reason, cfg, session) -> dict:
+    """v1.2.0 — provider dispatch: the explicit OpenAI-compatible key first,
+    then the Workers-AI REST lane (the scraper's own CF_ACCOUNT_ID +
+    CF_API_TOKEN pair — the repo secrets that already exist). Returns
+    {'text': ...} or {'error': ...}; never raises past this boundary."""
+    if cfg.get("ai_key"):
+        return ai_complete(job, plain, reason, cfg, session)
+    if cfg.get("cf_account") and cfg.get("cf_token"):
+        return cf_complete(job, plain, reason, cfg, session)
+    return {"error": "no_key"}
+
+
+def cf_complete(job, plain, reason, cfg, session) -> dict:
+    """Workers AI REST (api.cloudflare.com), the scraper's cf_polish lane:
+    one POST per model in the chain, 404/410 retires the model for the
+    rest of the run. The answer goes through the SAME sanitizer as the
+    OpenAI lane — a llama rewrite is held to the identical guards."""
+    chain = []
+    for m in [cfg.get("cf_model")] + CF_MODEL_CHAIN:
+        if m and m not in chain and m not in _dead_models:
+            chain.append(m)
+    if not chain:
+        return {"error": "all_models_retired"}
+    prompt = build_revise_prompt(job, plain, reason)
+    for model in chain:
+        url = "%s/client/v4/accounts/%s/ai/run/%s" % (
+            cfg.get("cf_base") or "https://api.cloudflare.com", cfg["cf_account"], model
+        )
+        try:
+            r = session.post(
+                url,
+                headers={"Authorization": "Bearer " + cfg["cf_token"], "Content-Type": "application/json"},
+                json={"messages": [{"role": "user", "content": prompt}]},
+                timeout=AI_TIMEOUT_S,
+            )
+            if r.status_code in (404, 410):
+                _dead_models.add(model)
+                continue  # retired — try the next model in the chain
+            if r.status_code == 429:
+                return {"error": "rate_limited"}
+            if r.status_code >= 400:
+                return {"error": "http_%d" % r.status_code}
+            data = r.json()
+            result = data.get("result") or {}
+            content = result.get("response") or "" if isinstance(result, dict) else ""
+            if not content:
+                return {"error": "empty_response"}
+            # success — the SAME sanitizer as the OpenAI lane (the llama
+            # answer is held to the identical guards), then stop: the
+            # chain is for failures, not for retries over a good answer.
+            return sanitize_revision_output(content, 0 if reason == "code_artifact" else len(plain or ""))
+        except ValueError:  # r.json() on a non-JSON body
+            return {"error": "bad_json"}
+        except requests.RequestException:
+            # scraper audit M32: the exception text embeds the REST URL (the
+            # CF account id rides it) — never print it; the class is enough.
+            return {"error": "request_failed"}
+    return {"error": "all_models_retired"}
+
+
 def ai_complete(job, plain, reason, cfg, session) -> dict:
     """One OpenAI-compatible chat call. Returns {'text': ...} or
     {'error': ...} — never raises past this boundary."""
@@ -507,6 +579,7 @@ class RunReport:
     rows_touched_limit: bool = False
     # v1.1.0 — scan-position + AI-lane honesty fields:
     ai_configured: bool = False
+    ai_provider: str = ""       # v1.2.0 — "openai:<model>" or "cf:<model>"
     ai_attempts: int = 0       # model calls actually attempted this run
     degraded: bool = False     # MODE=ai downgraded to trim (no key) — said loudly
     cursor_start: int = 0      # where this run resumed (trim_state)
@@ -538,10 +611,13 @@ class RunReport:
             )
         if self.degraded:
             lines.append(
-                "WARNING: MODE=ai without OPENAI_API_KEY — this run DEGRADED to trim mode; the"
+                "WARNING: MODE=ai without an AI provider (OPENAI_API_KEY, or the scraper's"
             )
             lines.append(
-                "         AI-only rows (code_artifact) and too-destructive rows stay unfixed until the key is set."
+                "         CF_ACCOUNT_ID + CF_API_TOKEN pair) — this run DEGRADED to trim; the"
+            )
+            lines.append(
+                "         AI-only rows (code_artifact) and too-destructive rows stay unfixed until a provider is set."
             )
         if self.ai_rejections:
             lines.append("AI rejections: %s" % dict_to_inline(self.ai_rejections))
@@ -586,11 +662,27 @@ def load_cfg() -> dict:
         "ai_key": os.environ.get("OPENAI_API_KEY", "").strip(),
         "ai_base": os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
         "ai_model": os.environ.get("AI_MODEL", "gpt-4o-mini").strip(),
+        # v1.2.0 — the Workers-AI lane, same env names as the scraper:
+        "cf_account": os.environ.get("CF_ACCOUNT_ID", "").strip(),
+        "cf_token": os.environ.get("CF_API_TOKEN", "").strip(),
+        "cf_model": os.environ.get("CF_MODEL", "").strip(),
+        # test/self-hosted-gateway knob; production never sets it
+        "cf_base": os.environ.get("CF_BASE_URL", "https://api.cloudflare.com").strip().rstrip("/"),
         # v1.1.0 — hard cap on model calls per run (an unbounded ai run
         # against thousands of code_artifact rows is a bill, not a fix).
         # Rows past the budget fall to the trim fallback / next run.
         "max_ai_per_run": env_int("MAX_AI_PER_RUN", 250),
     }
+
+
+def ai_provider_name(cfg: dict) -> str:
+    """The human-readable lane the run will use: an explicit OpenAI-
+    compatible key wins, then Workers AI (the scraper's CF pair)."""
+    if cfg.get("ai_key"):
+        return "openai:" + (cfg.get("ai_model") or "gpt-4o-mini")
+    if cfg.get("cf_account") and cfg.get("cf_token"):
+        return "cf:" + (cfg.get("cf_model") or CF_MODEL_CHAIN[0])
+    return ""
 
 
 def apply_revision(pg: Postgrest, job: dict, new_text: str, mode: str, provider=None, report: RunReport = None) -> dict:
@@ -638,24 +730,29 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    if cfg["mode"] == "ai" and not cfg["ai_key"]:
+    if cfg["mode"] == "ai" and not (cfg["ai_key"] or (cfg["cf_account"] and cfg["cf_token"])):
         # v1.1.0 — say it loudly AND reflect it in the report: the old
         # run printed one NOTE line, kept reporting mode='ai' in every
         # summary, and silently executed the trim path — 'ai 0' with no
         # visible reason.
+        # v1.2.0 — an OpenAI key is no longer the only lane: the scraper's
+        # own CF_ACCOUNT_ID + CF_API_TOKEN pair now counts as configured.
         print(
-            "WARNING: MODE=ai without OPENAI_API_KEY — degrading to trim mode.\n"
+            "WARNING: MODE=ai without any AI provider (no OPENAI_API_KEY and no\n"
+            "         CF_ACCOUNT_ID + CF_API_TOKEN pair) — degrading to trim mode.\n"
             "         code_artifact rows and too-destructive rows will stay unfixed\n"
-            "         until the OPENAI_API_KEY secret is set (Settings → Secrets → Actions).",
+            "         until a provider secret is set (the CF_* pair already exists\n"
+            "         for the scraper: Settings → Secrets and variables → Actions).",
             file=sys.stderr,
         )
         if not cfg["fallback_to_trim"]:
-            print("ERROR: MODE=ai, no key, FALLBACK_TO_TRIM=0 — nothing to do.", file=sys.stderr)
+            print("ERROR: MODE=ai, no provider, FALLBACK_TO_TRIM=0 — nothing to do.", file=sys.stderr)
             return 1
         cfg["mode"] = "trim"
-        report.mode = "trim (degraded from ai — no OPENAI_API_KEY)"
+        report.mode = "trim (degraded from ai — no AI provider configured)"
         report.degraded = True
-    report.ai_configured = bool(cfg["ai_key"])
+    report.ai_configured = bool(cfg["ai_key"] or (cfg["cf_account"] and cfg["cf_token"]))
+    report.ai_provider = ai_provider_name(cfg)
 
     pg = Postgrest(cfg["supabase_url"], cfg["supabase_key"], dry_run=cfg["dry_run"])
     session = requests.Session()
@@ -754,7 +851,7 @@ def main() -> int:
                 ai = {"error": "budget_exhausted"}
             else:
                 report.ai_attempts += 1
-                ai = ai_complete(r, plain, reason, cfg, session)
+                ai = revise_via_ai(r, plain, reason, cfg, session)
             if ai.get("text"):
                 res = apply_revision(pg, r, ai["text"], mode="ai", provider=cfg["ai_model"], report=report)
                 if res.get("ok"):
@@ -830,11 +927,11 @@ def main() -> int:
                 f.write("| fixed | %d (trim %d / ai %d) |\n" % (report.fixed, report.fixed_trim, report.fixed_ai))
                 f.write("| skipped (too destructive / needs AI) | %d / %d |\n" % (report.skipped_too_destructive, report.needs_ai))
                 f.write("| write errors | %d |\n" % report.write_errors)
-                if cfg["mode"] == "ai" and cfg["ai_key"]:
+                if cfg["mode"] == "ai" and (cfg["ai_key"] or (cfg["cf_account"] and cfg["cf_token"])):
                     f.write("| AI lane | configured (%s) — %d attempt(s), budget %d/run |\n"
-                            % (cfg["ai_model"], report.ai_attempts, cfg["max_ai_per_run"]))
+                            % (report.ai_provider or ai_provider_name(cfg), report.ai_attempts, cfg["max_ai_per_run"]))
                 if report.degraded:
-                    f.write("| AI lane | **NOT configured** — MODE=ai degraded to trim; set the OPENAI_API_KEY secret to fix the AI-only rows |\n")
+                    f.write("| AI lane | **NOT configured** — MODE=ai degraded to trim; set OPENAI_API_KEY, or the scraper's CF_ACCOUNT_ID + CF_API_TOKEN pair (already in repo secrets) |\n")
                 if not report.cursor_persisted:
                     f.write("| scan cursor | **not persisted** — trim_state is missing; run job-trimmer/schema.sql once |\n")
                 if report.ai_rejections:
@@ -869,6 +966,7 @@ def main() -> int:
                     "write_errors": report.write_errors,
                     "ai_rejections": report.ai_rejections,
                     "ai_configured": report.ai_configured,
+                    "ai_provider": report.ai_provider,
                     "ai_attempts": report.ai_attempts,
                     "degraded": report.degraded,
                     "cursor_start": report.cursor_start,

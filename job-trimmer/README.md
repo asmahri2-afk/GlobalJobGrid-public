@@ -65,7 +65,8 @@ here against the Supabase Postgres the site reads first.
 2. **First run — dry**: Actions → *Daily trim* → *Run workflow* → tick **dry run**. Read the step summary: the reason table, what would be fixed, what would be skipped.
 3. **Check `job_revisions` exists** in Supabase (the dry run's report notes it; if missing, run `schema.sql` once in the Supabase SQL editor — fixes work either way, but with the table you keep the audit trail).
 4. **Real run**: *Run workflow* without the dry-run tick, then let the schedule take over: **03:17 UTC daily**.
-5. **If you pick mode=ai**: the workflow FAILS FAST when `OPENAI_API_KEY` is not set (v1.1.0 — v1.0.0 silently degraded to trim and reported "ai 0" with no visible reason). The first `MAX_AI_PER_RUN` (default 250) rows get model fixes; the rest are tallied and picked up next run.
+5. **If you pick mode=ai**: the workflow FAILS FAST when NO provider is set (v1.1.0 — v1.0.0 silently degraded to trim and reported "ai 0" with no visible reason). The first `MAX_AI_PER_RUN` (default 250) rows get model fixes; the rest are tallied and picked up next run.
+6. **No OpenAI key needed (v1.2.0)**: MODE=ai runs on the SCRAPER's own Workers-AI lane — the `CF_ACCOUNT_ID` + `CF_API_TOKEN` secrets the Scraper workflow already uses. Same model chain (`@cf/meta/llama-3.3-70b-instruct-fp8-fast` → `llama-4-scout` → `llama-3.2-3b`, 404/410 retires a model for the run, `CF_MODEL` pins the first). An explicit `OPENAI_API_KEY` still wins when both are set; the CF answers pass through the SAME sanitizer as OpenAI ones.
 
 The battery (`python job-trimmer/test_trim.py`) runs as part of every workflow before touching data — the ported rules must stay green.
 
@@ -88,6 +89,8 @@ All through environment variables (the workflow maps its inputs/secrets onto the
 | `DRY_RUN` | `0` | `1` = report only, zero writes. |
 | `MAX_ROWS` | `15000` | rows scanned per run (id order; position persists in `trim_state`, wraps after the last row). |
 | `MAX_AI_PER_RUN` | `250` | model-call budget per run (mode=ai only). |
+| `CF_ACCOUNT_ID`, `CF_API_TOKEN` | *(unset)* | the Workers-AI REST lane (v1.2.0) — the scraper's own secrets, no OpenAI key needed. |
+| `CF_MODEL` | chain head | pins the first Workers-AI model (fallback chain behind it). |
 | `FALLBACK_TO_TRIM` | `1` | in `ai` mode, apply the deterministic cut when the AI answer is rejected/unavailable. |
 | `OPENAI_BASE_URL` | OpenAI | any chat-completions-compatible base URL. |
 | `AI_MODEL` | `gpt-4o-mini` | model name for the provider. |

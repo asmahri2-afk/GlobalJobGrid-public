@@ -21,10 +21,17 @@ name: Daily trim
 #   SUPABASE_URL         — the project REST base (https://xxxx.supabase.co)
 #   SUPABASE_SERVICE_KEY — the service_role secret key (production
 #                          authority; treat like a root credential)
-#   OPENAI_API_KEY       — REQUIRED for MODE=ai (any OpenAI-compatible
-#                          provider; add OPENAI_BASE_URL + AI_MODEL too).
-#                          Without it the job FAILS the pre-flight below
-#                          instead of silently degrading to trim (v1.1.0).
+#   OPENAI_API_KEY       — OPTIONAL AI provider #1 for MODE=ai (any
+#                          OpenAI-compatible endpoint; add OPENAI_BASE_URL
+#                          + AI_MODEL too).
+#   CF_ACCOUNT_ID,       — OPTIONAL AI provider #2 (v1.2.0): the Workers-AI
+#   CF_API_TOKEN,           REST lane the SCRAPER already uses — same secrets
+#   CF_MODEL                serve both jobs, so MODE=ai works with NO OpenAI
+#                          key at all. CF_MODEL pins the first model of the
+#                          fallback chain (default llama-3.3-70b-instruct-
+#                          fp8-fast; 404/410 retires a model for the run).
+#                          MODE=ai needs provider #1 OR #2 — the pre-flight
+#                          fails fast otherwise (never a silent degrade).
 #
 # The battery (job-trimmer/test_trim.py) runs BEFORE any data access —
 # the ported rules must stay green or the job stops.
@@ -80,15 +87,20 @@ jobs:
         run: python job-trimmer/test_trim.py
 
       # v1.1.0 — fail FAST when the run was explicitly asked to use AI
-      # but the key secret is absent: a silent degrade to trim produced
-      # "ai 0" runs with no visible reason (the v1.0.0 incident).
-      - name: AI-mode pre-flight (the key must exist when mode=ai)
+      # but no provider secret is present: a silent degrade to trim
+      # produced "ai 0" runs with no visible reason (the v1.0.0 incident).
+      # v1.2.0 — the Workers-AI lane: the scraper's own CF_ACCOUNT_ID +
+      # CF_API_TOKEN pair (already in repo secrets) counts as a provider,
+      # so an OpenAI key is no longer required for MODE=ai.
+      - name: AI-mode pre-flight (a provider must exist when mode=ai)
         env:
           MODE: ${{ github.event.inputs.mode || 'trim' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
-          if [ "$MODE" = "ai" ] && [ -z "$OPENAI_API_KEY" ]; then
-            echo "::error::MODE=ai requires the OPENAI_API_KEY secret (Settings → Secrets and variables → Actions). Set it, or run with mode=trim."
+          if [ "$MODE" = "ai" ] && [ -z "$OPENAI_API_KEY" ] && { [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_API_TOKEN" ]; }; then
+            echo "::error::MODE=ai needs a provider: the OPENAI_API_KEY secret, or the CF_ACCOUNT_ID + CF_API_TOKEN pair the scraper already uses (Settings → Secrets and variables → Actions). Set one, or run with mode=trim."
             exit 1
           fi
 
@@ -103,6 +115,9 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
           AI_MODEL: ${{ secrets.AI_MODEL }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_MODEL: ${{ secrets.CF_MODEL }}
         run: python job-trimmer/trim_jobs.py
 
       - name: Upload the run report

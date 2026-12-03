@@ -379,13 +379,51 @@ def run_config_suite():
         check("G3 a negative MAX_ROWS clamps to 1", tj.load_cfg()["max_rows"] == 1)
     # v1.1.0 — the AI budget knob (default 250, env override honored)
     check("G5 MAX_AI_PER_RUN parses (the v1.1.0 model-call budget)", tj.load_cfg()["max_ai_per_run"] == 250)
+    # v1.2.0 — the Workers-AI provider surface (the scraper's own secrets)
+    with mock.patch.dict(os.environ, {"CF_ACCOUNT_ID": "acct123", "CF_API_TOKEN": "tok", "CF_MODEL": "@cf/test-model"}):
+        cfg = tj.load_cfg()
+        check("G10 CF_ACCOUNT_ID/CF_API_TOKEN/CF_MODEL parse through (scraper parity)", cfg["cf_account"] == "acct123" and cfg["cf_token"] == "tok" and cfg["cf_model"] == "@cf/test-model")
+        check("G10b provider name resolves to the CF lane with the pinned model first", tj.ai_provider_name(cfg) == "cf:@cf/test-model", tj.ai_provider_name(cfg))
+    check("G10c with no provider configured the name is empty (degrade path)", tj.ai_provider_name(tj.load_cfg()) == "")
+    check("G10d an explicit OpenAI key WINS over the CF pair (provider #1 precedence)",
+          tj.ai_provider_name({**tj.load_cfg(), "ai_key": "k", "ai_model": "m1", "cf_account": "a", "cf_token": "t", "cf_model": "m2"}) == "openai:m1")
+    check("G10e revise_via_ai with no provider at all answers no_key", tj.revise_via_ai({}, "", "code_artifact", tj.load_cfg(), None) == {"error": "no_key"})
+    # the CF chain: 404/410 retirement walks to the next model, a good answer stops the walk
+    tj._dead_models.clear()
+    class _Resp:
+        def __init__(self, code, body):
+            self.status_code, self._body = code, body
+        def json(self):
+            return self._body
+    calls = []
+    def fake_post(url, **kw):
+        calls.append(url)
+        if "llama-3.3-70b" in url:
+            return _Resp(404, {})
+        return _Resp(200, {"result": {"response": "We are hiring a senior engineer to own our data platform end to end. You will design pipelines, guard data quality and mentor two junior engineers across the Berlin and Casablanca offices. Benefits include health insurance, a learning budget and flexible hybrid work arrangements for everyone on the team."}})
+    class _Sess:
+        def post(self, url, **kw):
+            return fake_post(url, **kw)
+    cfg = {**tj.load_cfg(), "cf_account": "acct123", "cf_token": "tok"}
+    out = tj.cf_complete({"title": "t", "company": "c", "category": "x", "location": "l"}, "old text", "mid_sentence_cut", cfg, _Sess())
+    check("G11 a 404 retires the model and the chain delivers the next model's answer", out.get("text", "").startswith("We are hiring") and "llama-4-scout" in calls[-1], (out, calls))
+    check("G11b the retired model is dead for the rest of the run", any("llama-3.3-70b" in m for m in tj._dead_models), tj._dead_models)
+    tj._dead_models.clear()
+    resp = [ _Resp(410, {}), _Resp(410, {}), _Resp(410, {}) ]
+    class _Sess2:
+        def post(self, url, **kw):
+            return resp.pop(0)
+    out2 = tj.cf_complete({"title": "t"}, "x", "code_artifact", cfg, _Sess2())
+    check("G11c every model retired → all_models_retired, never an exception", out2 == {"error": "all_models_retired"}, out2)
+    tj._dead_models.clear()
     with mock.patch.dict(os.environ, {"MAX_AI_PER_RUN": "17"}):
         check("G5b MAX_AI_PER_RUN env override", tj.load_cfg()["max_ai_per_run"] == 17)
     with mock.patch.dict(os.environ, {}, clear=True):
-        check("G4 defaults: trim mode, no dry run, full-table cap, AI budget 250", tj.load_cfg() == {
+        check("G4 defaults: trim mode, no dry run, full-table cap, AI budget 250, no CF lane", tj.load_cfg() == {
             "supabase_url": "", "supabase_key": "", "mode": "trim", "dry_run": False,
             "max_rows": tj.DEFAULT_MAX_ROWS, "fallback_to_trim": True,
             "ai_key": "", "ai_base": "https://api.openai.com/v1", "ai_model": "gpt-4o-mini",
+            "cf_account": "", "cf_token": "", "cf_model": "", "cf_base": "https://api.cloudflare.com",
             "max_ai_per_run": 250,
         })
     # v1.1.0 — the durable-cursor + honest-AI surfaces
