@@ -381,9 +381,9 @@ class Sync:
         employer columns; with sb_synced defaulting 0 the B-lane then
         merged the zeros back over the live Supabase rows."""
         if not rows:
-            return 0
+            return []
         if self.dry:
-            return 0
+            return []
         stmts = []
         for r in rows:
             vals = [
@@ -408,7 +408,23 @@ class Sync:
             else:
                 stmts.append({"sql": D1_INSERT_NO_ID, "params": vals})
         res = self.d1_query(stmts)
-        return sum(1 for r in res if (r.get("meta") or {}).get("changes"))
+        # v2 — return the ids whose INSERT actually CHANGED rows. INSERT OR
+        # IGNORE silently drops url-duplicates (fine — the row exists in
+        # D1) AND id-collisions (a d1_id pointing at an id occupied by a
+        # different url — the documented diverged-id-space case). The old
+        # count-only return made the A-lane flag ALL fetched ids, so an
+        # id-collision row was marked backed_up_to_d1 without ever landing
+        # in D1: never retried, a silent one-sided mirror behind a green
+        # "synced N" badge. stmts and res are statement-aligned (one
+        # INSERT per row), so zip() gives the verdict per row.
+        written_ids = []
+        for r, out in zip(rows, res):
+            try:
+                if (out.get("meta") or {}).get("changes"):
+                    written_ids.append(int(r["id"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+        return written_ids
 
     def ensure_sync_index(self):
         """Best-effort idx_jobs_sb_synced ensure (the v6.64.0 worker DDL).
@@ -477,11 +493,13 @@ class Sync:
                 log("A sb->d1: no unbacked rows")
                 break
             self.status["sb_to_d1"]["fetched"] += len(rows)
-            written = self.d1_upsert_sb_rows(rows)
-            self.status["sb_to_d1"]["written"] += written
-            self.sb_flag_backed([int(r["id"]) for r in rows], form)
-            self.status["sb_to_d1"]["flagged"] += len(rows)
-            log(f"A sb->d1: {len(rows)} fetched, {written} inserted, flagged")
+            written_ids = self.d1_upsert_sb_rows(rows)
+            self.status["sb_to_d1"]["written"] += len(written_ids)
+            # v2 — only the rows D1 actually wrote (an INSERT OR IGNORE
+            # drop stays unflagged, so the next run retries it).
+            self.sb_flag_backed(written_ids, form)
+            self.status["sb_to_d1"]["flagged"] += len(written_ids)
+            log(f"A sb->d1: {len(rows)} fetched, {len(written_ids)} inserted, flagged")
             if len(rows) < BATCH:
                 break
 

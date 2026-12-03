@@ -414,7 +414,7 @@ def run_config_suite():
         def post(self, url, **kw):
             return resp.pop(0)
     out2 = tj.cf_complete({"title": "t"}, "x", "code_artifact", cfg, _Sess2())
-    check("G11c every model retired → all_models_retired, never an exception", out2 == {"error": "all_models_retired"}, out2)
+    check("G11c every model retired → all_models_retired, never an exception, call count tallied", out2.get("error") == "all_models_retired" and out2.get("calls") == 3, out2)
     tj._dead_models.clear()
     with mock.patch.dict(os.environ, {"MAX_AI_PER_RUN": "17"}):
         check("G5b MAX_AI_PER_RUN env override", tj.load_cfg()["max_ai_per_run"] == 17)

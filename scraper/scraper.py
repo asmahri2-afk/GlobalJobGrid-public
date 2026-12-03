@@ -746,7 +746,7 @@ def _get_with_ua_retry(url: str, params: dict | None = None):
     if r.status_code == 403:
         r2 = _fetch_validated(url, params, {"User-Agent": BROWSER_UA})
         if r2.status_code == 200:
-            print(f"    {url[:60]}: 403 under the scraper UA — fetched with a browser UA", file=sys.stderr)
+            print(f"    {_redact_urls(url)[:60]}: 403 under the scraper UA — fetched with a browser UA", file=sys.stderr)
             return r2
         # still blocked → a real challenge; report it as what it is
         if "just a moment" in r2.text[:2000].lower() or "cloudflare" in r2.text[:2000].lower():
@@ -910,17 +910,27 @@ def _rss_items_et(root):
     """Strict-XML item walk (the fast path for well-formed feeds)."""
     meta_tags = ("region", "country", "state", "city", "location", "salary",
                  "type", "company", "skills")
+    # v1.x — the publish-date family (RSS pubDate, Atom published/updated,
+    # namespaced dc:date — _local strips the prefix). The whole RSS family
+    # used to yield date=None, so the 60-day freshness gate was DEAD for
+    # every feed-shaped source (stale postings ingested as "newest": the
+    # edge stamps created_at=now). is_fresh admits unparseable dates, so
+    # garbage-date feeds keep working.
+    date_tags = ("pubdate", "published", "updated", "date")
     items = []
     for el in root.iter():
         if _local(el.tag) not in ("item", "entry"):
             continue
         pick, meta, categories = {}, {}, []
         link = ""
+        item_date = ""
         for child in el:
             name = _local(child.tag)
             txt = (child.text or "").strip() if child.text else ""
             if name == "link":
                 link = txt or child.attrib.get("href", "") or link
+            elif name in date_tags and not item_date:
+                item_date = txt  # first publish-ish tag wins (pubDate > updated)
             elif name in ("description", "summary", "content"):
                 pick.setdefault("description", html.unescape(txt))
             elif name == "title":
@@ -935,6 +945,7 @@ def _rss_items_et(root):
             link = ""
         items.append({"title": pick.get("title", ""), "link": link,
                       "description": pick.get("description", ""),
+                      "date": item_date,
                       "meta": {**meta, "categories": categories}})
     return items
 
@@ -988,6 +999,9 @@ def parse_rss_like(text: str):
             link = html.unescape(m.group(1)) if m else ""
         if link and not link.startswith("http"):
             link = ""
+        # v1.x — the publish date rides the regex lane too (pubDate/
+        # published/updated/date; pick() is case-insensitive).
+        item_date = pick("pubDate") or pick("published") or pick("updated") or pick("date")
         meta, categories = {}, []
         for tag in meta_tags:
             v = pick(tag)
@@ -1001,6 +1015,7 @@ def parse_rss_like(text: str):
             "title": pick("title"),
             "link": link,
             "description": pick("description") or pick("summary") or pick("content"),
+            "date": item_date,
             "meta": {**meta, "categories": categories},
         })
     return items, channel_title
@@ -1049,7 +1064,7 @@ def source_rss_generic(url: str):
     if not items and not channel_title:
         stripped = text.lstrip()[:15].lower()
         if stripped.startswith(("<!doctype", "<html")):
-            print(f"    {url[:60]}: 200 but serves HTML, not a feed — "
+            print(f"    {_redact_urls(url)[:60]}: 200 but serves HTML, not a feed — "
                   f"the url is a page, not an RSS endpoint (fix it in the Data Sources panel)", file=sys.stderr)
             return
     geo_hint = geo_hint_from_channel(channel_title)
@@ -1067,7 +1082,7 @@ def source_rss_generic(url: str):
                                      clean(it["description"], 1600)] if b)[:2000]
         yield raw_item(title, company, link, meta.get("location") or geo_hint, desc,
                        meta.get("salary"), meta.get("categories", [])[:4],
-                       " ".join(meta.get("categories", [])[:4]), None)
+                       " ".join(meta.get("categories", [])[:4]), it.get("date") or None)
 
 
 def source_json_api(url: str):
@@ -1394,7 +1409,8 @@ def feed_endpoint_jobs(url: str):
                 desc = "\n".join(b for b in [labeled_bits(meta, ""),
                                              clean(it["description"], 1600)] if b)[:2000]
                 yield raw_item(title, company, link, meta.get("location"), desc,
-                               meta.get("salary"), meta.get("categories", [])[:4], "", None)
+                               meta.get("salary"), meta.get("categories", [])[:4], "",
+                               it.get("date") or None)
             return
         # generic <job>-shaped XML (whatjobs-style APIs): not RSS — walk
         # every element whose local name looks like a posting record.
@@ -1403,7 +1419,7 @@ def feed_endpoint_jobs(url: str):
     try:
         data = json.loads(text)
     except Exception:  # noqa: BLE001
-        print(f"    endpoint query: unparseable content from {url[:60]}", file=sys.stderr)
+        print(f"    endpoint query: unparseable content from {_redact_urls(url)[:60]}", file=sys.stderr)
         return
     if isinstance(data, dict):
         data = data.get("jobs") or data.get("results") or []

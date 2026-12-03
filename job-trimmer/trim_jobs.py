@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover
     print("ERROR: the `requests` package is required — pip install -r requirements.txt", file=sys.stderr)
     raise
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 REVISE_JOB_CAP = 2400           # plain-text storage cap, same as the site
 PAGE_SIZE = 500                 # rows fetched per PostgREST page
 DEFAULT_MAX_ROWS = 15000        # full-table per run (v1.1.0: the 3000 cap
@@ -383,7 +383,9 @@ def cf_complete(job, plain, reason, cfg, session) -> dict:
     if not chain:
         return {"error": "all_models_retired"}
     prompt = build_revise_prompt(job, plain, reason)
+    calls = 0  # v1.2.1 — real model HTTP calls, for the budget tally
     for model in chain:
+        calls += 1
         url = "%s/client/v4/accounts/%s/ai/run/%s" % (
             cfg.get("cf_base") or "https://api.cloudflare.com", cfg["cf_account"], model
         )
@@ -409,14 +411,19 @@ def cf_complete(job, plain, reason, cfg, session) -> dict:
             # success — the SAME sanitizer as the OpenAI lane (the llama
             # answer is held to the identical guards), then stop: the
             # chain is for failures, not for retries over a good answer.
-            return sanitize_revision_output(content, 0 if reason == "code_artifact" else len(plain or ""))
+            # v1.2.1 — the answer names the model that produced it.
+            out = sanitize_revision_output(content, 0 if reason == "code_artifact" else len(plain or ""))
+            if out.get("text"):
+                out["provider"] = model
+                out["calls"] = calls
+            return out
         except ValueError:  # r.json() on a non-JSON body
             return {"error": "bad_json"}
         except requests.RequestException:
             # scraper audit M32: the exception text embeds the REST URL (the
             # CF account id rides it) — never print it; the class is enough.
             return {"error": "request_failed"}
-    return {"error": "all_models_retired"}
+    return {"error": "all_models_retired", "calls": calls}
 
 
 def ai_complete(job, plain, reason, cfg, session) -> dict:
@@ -424,6 +431,19 @@ def ai_complete(job, plain, reason, cfg, session) -> dict:
     {'error': ...} — never raises past this boundary."""
     if not cfg.get("ai_key"):
         return {"error": "no_key"}
+    # v1.2.1 — the answer carries the model that produced it (the audit
+    # row's provider must not be a stale env default when the CF chain
+    # answered) and the call count (the budget tallies MODEL CALLS, not
+    # attempts — a 404-walking chain run can issue up to 4 calls per
+    # row).
+    out = _ai_complete_openai(job, plain, reason, cfg, session)
+    if out.get("text"):
+        out["provider"] = cfg.get("ai_model") or "gpt-4o-mini"
+        out["calls"] = 1
+    return out
+
+
+def _ai_complete_openai(job, plain, reason, cfg, session) -> dict:
     base = cfg.get("ai_base") or "https://api.openai.com/v1"
     url = base.rstrip("/") + "/chat/completions"
     payload = {
@@ -713,7 +733,15 @@ def apply_revision(pg: Postgrest, job: dict, new_text: str, mode: str, provider=
             "(see README); fixes continue WITHOUT the audit trail.",
             file=sys.stderr,
         )
-    patch = pg.patch_row("jobs", "id=eq.%d" % int(job["id"]), {"description": new_text[:REVISE_JOB_CAP], "rich": 0})
+    # v1.2.1 — sentence-safe cap: the sanitizer guarantees a sentence
+    # boundary but no length ceiling, so a verbose rewrite longer than
+    # REVISE_JOB_CAP got sliced mid-sentence here — and the NEXT run
+    # re-flagged the row mid_sentence_cut and re-spent an AI budget on
+    # it (a churn loop). Trim at the last complete sentence instead.
+    capped = new_text[:REVISE_JOB_CAP]
+    if len(new_text) > REVISE_JOB_CAP:
+        capped = trim_to_complete_sentence(capped) or capped
+    patch = pg.patch_row("jobs", "id=eq.%d" % int(job["id"]), {"description": capped, "rich": 0})
     if patch not in (200, 204):
         return {"error": "update_failed_http_%s" % patch}
     return {"ok": True, "len_before": len(plain_of(orig, rich)), "len_after": len(new_text)}
@@ -852,8 +880,19 @@ def main() -> int:
             else:
                 report.ai_attempts += 1
                 ai = revise_via_ai(r, plain, reason, cfg, session)
+                # v1.2.1 — the budget tallies MODEL CALLS: a chain walk
+                # (404 retirement) can issue several per row; count them
+                # all so MAX_AI_PER_RUN stays a real ceiling.
+                extra = (ai.get("calls") or 1) - 1
+                if extra > 0:
+                    report.ai_attempts += extra
             if ai.get("text"):
-                res = apply_revision(pg, r, ai["text"], mode="ai", provider=cfg["ai_model"], report=report)
+                # v1.2.1 — the provider that ACTUALLY answered (the chain's
+                # model, or the OpenAI-compatible model), never a stale env
+                # default: the audit row the site's admin panel reads must
+                # be attributable.
+                res = apply_revision(pg, r, ai["text"], mode="ai",
+                                     provider=ai.get("provider") or ai_provider_name(cfg), report=report)
                 if res.get("ok"):
                     report.fixed += 1
                     report.fixed_ai += 1

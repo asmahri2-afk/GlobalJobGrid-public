@@ -117,7 +117,7 @@ jobs:
           AI_MODEL: ${{ secrets.AI_MODEL }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_MODEL: ${{ secrets.CF_MODEL }}
+          CF_MODEL: ${{ vars.CF_MODEL || secrets.CF_MODEL }} # v1.2.1 — vars (the scraper's documented knob) with a secrets fallback
         run: python job-trimmer/trim_jobs.py
 
       - name: Upload the run report
