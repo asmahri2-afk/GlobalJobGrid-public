@@ -28,7 +28,8 @@ Modes:
                   trim (FALLBACK_TO_TRIM=1, the default).
 
 Everything is configurable through environment variables (see README.md).
-DRY_RUN=1 assesses and reports exactly what WOULD change, writes nothing.
+DRY_RUN=1 assesses and reports exactly what WOULD change, writes nothing —
+and (v1.2.2) never calls a model: a dry run spends zero AI budget.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ except ImportError:  # pragma: no cover
     print("ERROR: the `requests` package is required — pip install -r requirements.txt", file=sys.stderr)
     raise
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 REVISE_JOB_CAP = 2400           # plain-text storage cap, same as the site
 PAGE_SIZE = 500                 # rows fetched per PostgREST page
 DEFAULT_MAX_ROWS = 15000        # full-table per run (v1.1.0: the 3000 cap
@@ -877,6 +878,14 @@ def main() -> int:
             # so an unbounded ai run can never become an unbounded bill.
             if report.ai_attempts >= cfg["max_ai_per_run"]:
                 ai = {"error": "budget_exhausted"}
+            elif cfg["dry_run"]:
+                # v1.2.2 — a DRY RUN never spends model budget. The write
+                # path is a no-op placeholder in dry-run anyway, so calling
+                # the model would bill real tokens (CF or OpenAI) for rows
+                # that can never be written. The row is tallied as an
+                # ai_rejection 'dry_run' and the deterministic trim
+                # fallback below still reports what WOULD change.
+                ai = {"error": "dry_run"}
             else:
                 report.ai_attempts += 1
                 ai = revise_via_ai(r, plain, reason, cfg, session)

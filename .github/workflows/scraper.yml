@@ -59,7 +59,12 @@ on:
     # nudge (GitHub documents that schedules registered by a deprovisioned
     # actor stop firing while manual dispatch keeps working; a cron change
     # committed by an active account with write access re-registers it).
-    - cron: "17,47 * * * *"
+    # v6.75.0 (round 4) — moved 17/47 -> 19/49 for the SAME nudge: the
+    # db-sync commit trail on main went silent after 2026-12-02 15:04 UTC
+    # (~48 runs/day expected, zero since), the classic dead-schedule
+    # signature. A manual workflow_dispatch re-arms it too — the branch
+    # guard on the status push (below) makes branch runs safe now.
+    - cron: "19,49 * * * *"
   workflow_dispatch: {}
 
 concurrency:
@@ -266,6 +271,13 @@ jobs:
           git add sync/status.json
           if git diff --cached --quiet; then
             echo "status unchanged — nothing to commit"
+          elif [ "${GITHUB_REF_NAME:-main}" != "main" ]; then
+            # v6.75.0 (round 4) — a manual run from a feature branch must
+            # never move main: the runner's checkout is that branch's tree,
+            # and 'git push origin HEAD:main' would publish it as main.
+            # Report the verdict, drop the commit, keep main untouched.
+            echo "not on main (GITHUB_REF_NAME=${GITHUB_REF_NAME}) — status.json NOT pushed"
+            git reset -q HEAD -- sync/status.json
           else
             git commit -q -m "db-sync: ${verdict} ($(date -u +%Y-%m-%dT%H:%MZ))"
             git push origin HEAD:main

@@ -10,6 +10,7 @@ the job_revisions-then-jobs contract and the never-touch-employer rail.
 Run: python3 test_trim.py   (no network, no keys — pure local)
 """
 
+import inspect
 import json
 import io
 import os
@@ -385,6 +386,15 @@ def run_config_suite():
         check("G10 CF_ACCOUNT_ID/CF_API_TOKEN/CF_MODEL parse through (scraper parity)", cfg["cf_account"] == "acct123" and cfg["cf_token"] == "tok" and cfg["cf_model"] == "@cf/test-model")
         check("G10b provider name resolves to the CF lane with the pinned model first", tj.ai_provider_name(cfg) == "cf:@cf/test-model", tj.ai_provider_name(cfg))
     check("G10c with no provider configured the name is empty (degrade path)", tj.ai_provider_name(tj.load_cfg()) == "")
+    # v1.2.2 — a DRY RUN never spends model budget: the ai-mode loop gates
+    # on cfg["dry_run"] BEFORE revise_via_ai (the write path is a no-op
+    # placeholder in dry-run anyway; billing tokens for it was pure waste).
+    src = inspect.getsource(tj)
+    check('G20 dry-run gates the model call (ai = {"error": "dry_run"} fires before revise_via_ai)',
+          'elif cfg["dry_run"]:' in src and 'ai = {"error": "dry_run"}' in src
+          and src.index('elif cfg["dry_run"]:') < src.index('ai = revise_via_ai(r, plain, reason, cfg, session)'),
+          'the gate is missing or ordered after the call')
+    check("G20b trimmer version 1.2.2 (the dry-run model-budget fix release)", tj.VERSION == "1.2.2", tj.VERSION)
     check("G10d an explicit OpenAI key WINS over the CF pair (provider #1 precedence)",
           tj.ai_provider_name({**tj.load_cfg(), "ai_key": "k", "ai_model": "m1", "cf_account": "a", "cf_token": "t", "cf_model": "m2"}) == "openai:m1")
     check("G10e revise_via_ai with no provider at all answers no_key", tj.revise_via_ai({}, "", "code_artifact", tj.load_cfg(), None) == {"error": "no_key"})

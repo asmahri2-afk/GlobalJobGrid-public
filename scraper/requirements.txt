@@ -5,6 +5,6 @@ requests==2.34.2  # v6.35.1 — external audit: pinned (was >=2.31; identical co
 # depends on the HTTPSConnectionPool server_hostname/assert_hostname
 # contract, which a drifting urllib3 could change under us).
 urllib3==2.8.0
-charset-normalizer==3.4.7
+charset-normalizer==3.5.3  # v6.75.0 round 4 — aligned with the hash-verified scraper/requirements.lock (3.4.7 here vs 3.5.3 in the lock meant CI and docs disagreed)
 idna==3.20
 certifi==2026.11.20

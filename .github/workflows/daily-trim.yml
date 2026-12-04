@@ -14,8 +14,9 @@ name: Daily trim
 # wraps after the last row — the default cap (15000) covers the whole
 # table, so the dashboard's incomplete count and this run converge.
 #
-# SCHEDULE: 03:17 UTC daily (offset from the scraper's cadence and from
-# the top-of-hour cron congestion). Runs are idempotent.
+# SCHEDULE: 03:37 UTC daily (v6.75.0 round 3: moved off 03:17, which
+# collided with the scraper's sync lane; still off the top-of-hour
+# congestion). Runs are idempotent.
 #
 # SECRETS (repo Settings → Secrets and variables → Actions):
 #   SUPABASE_URL         — the project REST base (https://xxxx.supabase.co)

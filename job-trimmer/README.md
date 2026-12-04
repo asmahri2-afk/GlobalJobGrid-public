@@ -6,7 +6,7 @@
 
 The [Global Job Grid](https://www.globaljobgrid.com) admin dashboard already has a "Post integrity" engine: it scans every live job post for cut-off descriptions and fixes them — deterministically (cut back to the last complete sentence) or with AI. But it runs **inside a Cloudflare Pages Worker**: batches of 8 rows per request, a ~30-second wall, an 80-row window, CPU and subrequest budgets. Perfectly fine for a dozen rows; hopeless when the backlog is a thousand posts.
 
-This repository is the **same engine, ported to Python, running on GitHub Actions** — no Workers limits, a 25-minute budget, retries with backoff, and a hard row cap you control. It talks straight to the **Supabase Postgres** the site reads (the site's reads are Supabase-first; your writes are the authoritative ones).
+This repository is the **same engine, ported to Python, running on GitHub Actions** — no Workers limits, a 60-minute budget (v6.75.0: raised from 25 — the first full sweep used 17 of them while the table grows), retries with backoff, and a hard row cap you control. It talks straight to the **Supabase Postgres** the site reads (the site's reads are Supabase-first; your writes are the authoritative ones).
 
 > **v6.75.0 honesty note (the round-2 audit):** the sync cycle mirrors *new rows* to D1, but **PATCHes to rows that already exist** — description
 > trims, country repairs — live in Supabase only: D1 keeps the pre-repair bytes until a row is re-created. The D1-served surfaces (SB-unavailable
@@ -48,7 +48,7 @@ Plus:
 - **The adequacy floor**: a trim only applies when the survivor is ≥ `max(80, 40%)` of the original — a 2-word survivor is never stored.
 - **`MAX_ROWS` cap** (default 15000 — the whole table) per run; the scan position persists in the **`trim_state`** table (schema.sql) and wraps to id 0 after the last row, so a capped run resumes exactly where it stopped and nothing goes permanently unseen. (v1.1.0: v1.0.0 restarted at id 0 every run, so with the old 3000 cap on an 11k-row table the rows past id 3000 were never scanned while the report claimed "the next run continues".)
 - **`MAX_AI_PER_RUN` budget** (default 250) — mode=ai can never become an unbounded bill: rows past the budget are tallied `budget_exhausted`, fall back to the deterministic trim when safe, and are picked up by later runs.
-- **`DRY_RUN=1`** assesses and reports exactly what *would* change, writes nothing.
+- **`DRY_RUN=1`** assesses and reports exactly what *would* change, writes nothing — and never calls a model (v1.2.2), so a dry run spends zero AI budget.
 
 ## One deliberate deviation from the site engine
 
