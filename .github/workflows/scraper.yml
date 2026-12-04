@@ -30,7 +30,6 @@
 #   CF_MODEL       — optional. Pin a polish model (default
 #                    llama-3.3-70b-instruct-fp8-fast + a fallback chain;
 #                    410/404 answers retire a model for the run).
-#   SITE_URL       — REQUIRED variable in this repo (no default here).
 #
 # THE SYNC LANE: this workflow ALSO knocks /api/cron?action=sb-sync
 # (Bearer CRON_SECRET) after shipping batches — the Supabase → D1
@@ -110,7 +109,7 @@ jobs:
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_MODEL: ${{ vars.CF_MODEL }}
+          CF_MODEL: ${{ vars.CF_MODEL || secrets.CF_MODEL }} # v6.75.0 — vars (the documented knob) with a secrets fallback; the header lists it under SECRETS, so either store works
           ENRICH_LIMIT: ${{ vars.ENRICH_LIMIT }}
           POLISH_LIMIT: ${{ vars.POLISH_LIMIT }}
           AI_BUDGET_S: ${{ vars.AI_BUDGET_S }}

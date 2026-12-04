@@ -30,11 +30,11 @@ concurrency:
 jobs:
   repair:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30 # v6.75.0 — the 5000-row cap (one PATCH + 50ms sleep per row, plus retries) needs ~3x the old 10-minute budget
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (v6.75.0 — SHA pin: these workflows hold SUPABASE_SERVICE_KEY; a moved tag must never execute code with it)
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (v6.75.0 — SHA pin, same doctrine)
         with:
           python-version: "3.12"
 

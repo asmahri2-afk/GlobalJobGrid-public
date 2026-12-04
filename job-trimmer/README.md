@@ -6,7 +6,12 @@
 
 The [Global Job Grid](https://www.globaljobgrid.com) admin dashboard already has a "Post integrity" engine: it scans every live job post for cut-off descriptions and fixes them — deterministically (cut back to the last complete sentence) or with AI. But it runs **inside a Cloudflare Pages Worker**: batches of 8 rows per request, a ~30-second wall, an 80-row window, CPU and subrequest budgets. Perfectly fine for a dozen rows; hopeless when the backlog is a thousand posts.
 
-This repository is the **same engine, ported to Python, running on GitHub Actions** — no Workers limits, a 25-minute budget, retries with backoff, and a hard row cap you control. It talks straight to the **Supabase Postgres** the site reads (the site's reads are Supabase-first; its own sync cycle mirrors to D1 — your writes are the authoritative ones).
+This repository is the **same engine, ported to Python, running on GitHub Actions** — no Workers limits, a 25-minute budget, retries with backoff, and a hard row cap you control. It talks straight to the **Supabase Postgres** the site reads (the site's reads are Supabase-first; your writes are the authoritative ones).
+
+> **v6.75.0 honesty note (the round-2 audit):** the sync cycle mirrors *new rows* to D1, but **PATCHes to rows that already exist** — description
+> trims, country repairs — live in Supabase only: D1 keeps the pre-repair bytes until a row is re-created. The D1-served surfaces (SB-unavailable
+> fallback reads, the read-park recovery lanes) show the unrepaired text. A true SB→D1 update-mirror lane is future work; until then treat this
+> repo's fixes as Supabase-authoritative, not dual-store.
 
 ```
 once a day → scan live auto-scraped posts → find the cut-off ones →
@@ -64,7 +69,7 @@ here against the Supabase Postgres the site reads first.
    - Optional (only for `MODE=ai`): `OPENAI_API_KEY`, and if you use an OpenAI-compatible provider (Groq, OpenRouter, DeepInfra, …) also `OPENAI_BASE_URL` and `AI_MODEL`.
 2. **First run — dry**: Actions → *Daily trim* → *Run workflow* → tick **dry run**. Read the step summary: the reason table, what would be fixed, what would be skipped.
 3. **Check `job_revisions` exists** in Supabase (the dry run's report notes it; if missing, run `schema.sql` once in the Supabase SQL editor — fixes work either way, but with the table you keep the audit trail).
-4. **Real run**: *Run workflow* without the dry-run tick, then let the schedule take over: **03:17 UTC daily**.
+4. **Real run**: *Run workflow* without the dry-run tick, then let the schedule take over: **03:37 UTC daily**.
 5. **If you pick mode=ai**: the workflow FAILS FAST when NO provider is set (v1.1.0 — v1.0.0 silently degraded to trim and reported "ai 0" with no visible reason). The first `MAX_AI_PER_RUN` (default 250) rows get model fixes; the rest are tallied and picked up next run.
 6. **No OpenAI key needed (v1.2.0)**: MODE=ai runs on the SCRAPER's own Workers-AI lane — the `CF_ACCOUNT_ID` + `CF_API_TOKEN` secrets the Scraper workflow already uses. Same model chain (`@cf/meta/llama-3.3-70b-instruct-fp8-fast` → `llama-4-scout` → `llama-3.2-3b`, 404/410 retires a model for the run, `CF_MODEL` pins the first). An explicit `OPENAI_API_KEY` still wins when both are set; the CF answers pass through the SAME sanitizer as OpenAI ones.
 
@@ -123,6 +128,6 @@ test_trim.py                     the battery: 54 checks, runs before every job
 fix_countries.py                 the one-shot country repair (generated maps)
 schema.sql                       job_revisions + trim_state DDL (only if your DB lacks them)
 requirements.txt                 requests
-../.github/workflows/daily-trim.yml      the schedule (03:17 UTC) + dispatch
+../.github/workflows/daily-trim.yml      the schedule (03:37 UTC) + dispatch
 ../.github/workflows/repair-countries.yml the manual country repair
 ```

@@ -4,7 +4,7 @@ requests==2.34.2  # v6.35.1 — external audit: pinned (was >=2.31; identical co
 # different urllib3/charset-normalizer builds — and the pinned-DNS adapter
 # depends on the HTTPSConnectionPool server_hostname/assert_hostname
 # contract, which a drifting urllib3 could change under us).
-urllib3==2.6.3
+urllib3==2.8.0
 charset-normalizer==3.4.7
-idna==3.11
-certifi==2026.2.25
+idna==3.20
+certifi==2026.11.20

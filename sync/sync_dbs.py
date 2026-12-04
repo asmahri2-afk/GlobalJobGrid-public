@@ -500,7 +500,7 @@ class Sync:
             self.sb_flag_backed(written_ids, form)
             self.status["sb_to_d1"]["flagged"] += len(written_ids)
             log(f"A sb->d1: {len(rows)} fetched, {len(written_ids)} inserted, flagged")
-            if len(rows) < BATCH:
+            if len(rows) < BATCH or self.dry:
                 break
 
         # B — D1 -> Supabase (unsynced rows)
@@ -518,7 +518,7 @@ class Sync:
             self.d1_flag_synced([int(r["id"]) for r in rows])
             self.status["d1_to_sb"]["flagged"] += len(rows)
             log(f"B d1->sb: {len(rows)} fetched, upserted, flagged")
-            if len(rows) < BATCH:
+            if len(rows) < BATCH or self.dry:
                 break
 
         self.status["at"] = datetime.now(timezone.utc).isoformat()

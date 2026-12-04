@@ -38,7 +38,7 @@ name: Daily trim
 
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "37 3 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -74,9 +74,9 @@ jobs:
     # the sweep safe past a ~40k-row table (public repo: minutes are free).
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (v6.75.0 — SHA pin: these workflows hold SUPABASE_SERVICE_KEY; a moved tag must never execute code with it)
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (v6.75.0 — SHA pin, same doctrine)
         with:
           python-version: "3.12"
 
@@ -122,7 +122,7 @@ jobs:
 
       - name: Upload the run report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: run-report-${{ github.run_id }}
           path: run-report.json
