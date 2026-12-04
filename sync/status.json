@@ -1,24 +1,24 @@
 {
-  "at": "2026-12-04T03:40:33.221489+00:00",
+  "at": "2026-12-04T13:59:07.941106+00:00",
   "color": "yellow",
   "d1_to_sb": {
-    "fetched": 201,
-    "flagged": 201,
-    "written": 201
+    "fetched": 300,
+    "flagged": 300,
+    "written": 300
   },
   "dry_run": false,
-  "duration_s": 3.87,
+  "duration_s": 5.78,
   "errors": [],
   "in_sync": false,
   "label": "db sync",
-  "message": "synced 211",
+  "message": "synced 335",
   "ok": true,
-  "rows_read": 623,
-  "rows_written": 532,
+  "rows_read": 970,
+  "rows_written": 1055,
   "sb_to_d1": {
-    "fetched": 10,
-    "flagged": 10,
-    "written": 10
+    "fetched": 35,
+    "flagged": 35,
+    "written": 35
   },
   "schemaVersion": 1
 }
