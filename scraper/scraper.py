@@ -148,7 +148,7 @@ AGGREGATOR_HOSTS = {
     "remotefirstjobs.com", "jawb.ma", "lexgo.be", "jobsquare.ma",
     "remoteok.com", "workingnomads.com", "devglobaljobs.com",
 }
-REVIEW_LIMIT = int(os.environ.get("REVIEW_LIMIT") or 45)   # max AI review calls per run
+REVIEW_LIMIT = int(os.environ.get("REVIEW_LIMIT") or 45)   # max AI review CALLS per run
 REVIEW_BATCH = 15          # candidates per review call (id, url host, text)
 # The provider ids the edge's normalizeReview accepts in `by` (a verdict
 # stamped with anything else is no review at all there). Must equal the
@@ -405,21 +405,39 @@ def redirect_hop(url: str) -> str:
 def employer_controlled(url: str) -> bool:
     """v6.77.0 — True when the page behind the link is one the EMPLOYER
     controls: an ATS board, or a domain that is neither an aggregator nor a
-    redirect hop. Mirrors listing_standard.js employerControlledUrl (the
-    jobs./careers. subdomain exception the edge's companySiteFromUrl makes
-    is KEPT here — boards.greenhouse.io and jobs.lever.co are the feeds'
-    own links)."""
+    redirect hop. v6.79.1 — PARITY WITH listing_standard.js
+    employerControlledUrl, exactly: the edge's companySiteFromUrl REFUSES
+    jobs./careers./boards./apply./portal. hosts as "subdomain noise" and
+    applies SITE_BLOCKLIST unconditionally, and this mirror must answer
+    what the edge answers (the first live run under the standard shipped
+    ~139 unreviewed rows whose links sat on jobs./boards. hosts; the edge
+    refused every one as not_reviewed and the whole batch 400'd). The
+    v6.77.0 comment claimed the edge "makes a jobs./careers. subdomain
+    exception" — read backwards: the exception is in the ATS list
+    (boards.greenhouse.io, jobs.lever.co), not in companySiteFromUrl."""
     host = host_of(url)
     if not host or redirect_hop(url):
         return False
     for h in ATS_HOSTS:
         if host == h or host.endswith("." + h):
             return True
-    if not host.startswith(("jobs.", "careers.", "boards.")):
-        for h in AGGREGATOR_HOSTS:
-            if host == h or host.endswith("." + h):
-                return False
-    return "." in host
+    for h in AGGREGATOR_HOSTS:
+        if host == h or host.endswith("." + h):
+            return False
+    # companySiteFromUrl's own shape checks: a real dotted public host,
+    # 5-100 characters, a 2+-letter a-z TLD — and NOT jobs./careers./
+    # boards./apply./portal. subdomain noise. A host that fails any of
+    # those is not a page the edge will ever call employer-controlled.
+    if len(host) < 5 or len(host) > 100:
+        return False
+    tld = host.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        return False
+    if host.startswith(("jobs.", "careers.", "boards.", "apply.", "app.",
+                       "portal.", "career.", "vacancies.", "recruit.",
+                       "recruiting.", "jobs2.")):
+        return False
+    return True
 
 
 def html_to_text(raw: str) -> str:
@@ -2037,10 +2055,16 @@ def main() -> int:
     # (the row waits for the next run). Known urls are not reviewed — the
     # site already has them.
     review_pool = [j for j in all_jobs if j["url"] not in known_urls]
-    reviewed = 0
+    # v6.79.1 — the cap counts CALLS, not ok-verdicts: REVIEW_LIMIT is
+    # documented as "max AI review CALLS" and one call reads REVIEW_BATCH
+    # candidates. Counting verdicts stopped the first live run after 45
+    # 'ok's (~3 calls' worth) and left 235 of 280 candidates unreviewed —
+    # rows that then shipped only through the employer_controlled parity
+    # hole and were refused by the edge as not_reviewed.
+    review_calls = 0
     for i in range(0, len(review_pool), REVIEW_BATCH):
         batch = review_pool[i:i + REVIEW_BATCH]
-        if reviewed >= REVIEW_LIMIT:
+        if review_calls >= REVIEW_LIMIT:
             break
         for k, j in enumerate(batch):
             j["_id"] = str(i + k)
@@ -2049,6 +2073,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 — one bad review never kills the ship
             print(f"    review failed ({exc})", file=sys.stderr)
             continue
+        review_calls += 1
         for j in batch:
             v = verdicts.get(j["_id"])
             if v is None:
@@ -2059,7 +2084,6 @@ def main() -> int:
             j["review"] = {"v": 1, "verdict": v["verdict"], "kind": v["kind"], "by": v["by"]}
             if v["verdict"] == "ok":
                 pool.review["ok"] += 1
-                reviewed += 1
             else:
                 pool.review["reject"] += 1
     if review_pool:
@@ -2077,9 +2101,19 @@ def main() -> int:
     refused_permanent: list[str] = []
     refused_transient = 0
     by_reason: dict[str, int] = {}
+    known_shipped = 0
     for j in all_jobs:
         if j["url"] in known_urls:
-            ship.append(j)  # the site already holds it — the UNIQUE contract dedupes
+            # v6.79.1 — known urls ship NOTHING: the edge's UNIQUE
+            # contract would only answer 'duplicate', and since v6.77.0
+            # it re-judges every shipped row against the listing
+            # standard — a stored row whose text is the old 600-char cut
+            # now FAILS that gate, so re-shipping it risks the whole
+            # batch 400ing ('no admissible jobs in batch', the exit-3
+            # run of 11 December 2026). The row is already on the board;
+            # dropping it from the ship costs nothing and saves the
+            # 20/min ingest budget for new rows.
+            known_shipped += 1
             continue
         review = j.get("review") or {}
         ok_verdict = review.get("verdict") == "ok"
@@ -2119,6 +2153,7 @@ def main() -> int:
           + (f"({', '.join(f'{k}×{v}' for k, v in sorted(by_reason.items()))})" if by_reason else "")
           + f", {hop_dropped} redirect-hop link(s) dropped"
           + (f", {mem_skipped} rejection-memory skip(s)" if mem_skipped else "")
+          + (f", {known_shipped} already stored (not shipped)" if known_shipped else "")
           + f", {len(failures)} failed sources")
 
     # v6.77.0 — DRY RUN: everything above ran (feeds, page fetches, review,
