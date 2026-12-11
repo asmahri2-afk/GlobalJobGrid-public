@@ -103,6 +103,78 @@ PUBLISHED_WITHIN_DAYS = 60
 MAX_PER_SOURCE = 60     # the edge slices every feed at 60 items
 KEY_COOLDOWN_CAP_S = 300  # Retry-After is honored but never trusted past 5 min
 
+# ── v6.77.0 — the listing standard, scraper side ────────────────────────────
+# The site (functions/api/_lib/listing_standard.js) admits a NEW listing only
+# when the page built from it carries real content. The scraper applies the
+# same rules BEFORE shipping, so a row is reviewed and carried only when the
+# edge will accept it. The word floors mirror the edge's constants; the caps
+# match LISTING_DESC_CAP.
+STANDARD_MIN_WORDS = 120          # a reviewed row (AI verdict ok)
+STANDARD_MIN_WORDS_UNREVIEWED = 200  # no verdict — the floor for an
+                                     # employer-controlled link
+STANDARD_DESC_CAP = 6000
+DESCRIPTION_MIN_CHARS = 600       # the OLD stored cut — kept as the marker
+                                     # below which a description is "thin"
+# The redirect hops the edge refuses as apply links (listing_standard.js
+# REDIRECT_HOP_HOSTS + the google.com/url redirector). A row whose link goes
+# through one of these names no publisher and ships nothing.
+REDIRECT_HOP_HOSTS = {
+    "news.google.com", "t.co", "bit.ly", "tinyurl.com", "goo.gl",
+    "shorturl.at", "lnkd.in", "ow.ly", "buff.ly", "is.gd", "cutt.ly",
+}
+# The ATS boards the edge counts as employer-controlled (an employer writes
+# and owns the posting; the host merely serves it).
+ATS_HOSTS = {
+    "greenhouse.io", "lever.co", "ashbyhq.com", "workable.com",
+    "smartrecruiters.com", "bamboohr.com", "breezy.hr", "jobvite.com",
+    "myworkday.com", "workday.com", "icims.com", "jazzhr.com",
+    "recruitee.com", "teamtailor.com", "personio.de",
+}
+# The aggregators the edge's SITE_BLOCKLIST refuses as employer sites — a
+# link to one of these is NOT an employer-controlled page (the board re-
+# publishes other people's postings; the employer does not control it).
+# Mirrors the [sameas-parity] list the edge and the SPA keep identical.
+AGGREGATOR_HOSTS = {
+    "remotive.com", "weworkremotely.com", "weworkremotely.co", "himalayas.app",
+    "jobicy.com", "realworkfromanywhere.com", "politepaul.com", "linkedin.com",
+    "indeed.com", "glassdoor.com", "ziprecruiter.com", "glassdoor.co.uk",
+    "jooble.org", "join.com", "welcometothejungle.com", "jobteaser.com",
+    "stepstone.com", "xing.com", "monster.com", "monster.co.uk",
+    "totaljobs.com", "reed.co.uk", "cv-library.co.uk", "jobserve.com",
+    "dice.com", "builtin.com", "angellist.com", "wellfound.com",
+    "ycombinator.com", "hired.com", "vettery.com", "otta.com", "cord.co",
+    "medium.com", "substack.com", "github.io", "notion.site", "typeform.com",
+    "forms.gle", "docs.google.com", "apply.now", "forms.office.com",
+    "yubhub.co", "authenticjobs.com", "whatjobs.com", "reliefweb.int",
+    "remotefirstjobs.com", "jawb.ma", "lexgo.be", "jobsquare.ma",
+    "remoteok.com", "workingnomads.com", "devglobaljobs.com",
+}
+REVIEW_LIMIT = int(os.environ.get("REVIEW_LIMIT") or 45)   # max AI review calls per run
+REVIEW_BATCH = 15          # candidates per review call (id, url host, text)
+# The provider ids the edge's normalizeReview accepts in `by` (a verdict
+# stamped with anything else is no review at all there). Must equal the
+# edge's REVIEW_PROVIDERS — pinned by the pool battery against the source.
+REVIEW_PROVIDERS = frozenset(
+    ["gemini", "groq", "mistral", "zai", "puter", "openrouter", "cerebras", "nvidia"])
+DRY_RUN = bool(os.environ.get("SCRAPER_DRY_RUN"))   # fetch + review, no ship
+# English test (the edge's looksEnglish): the share of tokens drawn from
+# the commonest English function words must reach this floor. Calibrated on
+# real postings — Spanish/Portuguese cognate text measures below, true
+# English clears it comfortably.
+ENGLISH_STOPWORDS = {
+    "the", "and", "to", "of", "a", "in", "for", "with", "is", "on", "our",
+    "you", "will", "be", "as", "or", "an", "we", "are", "this", "that",
+    "from", "at", "by", "it", "their", "your", "all", "not", "have", "has",
+    "can", "who", "they", "if", "into", "any", "each", "other", "more",
+    "most", "about", "do", "does", "was", "were", "been", "his", "her",
+    "its", "one", "also", "how", "out", "up", "down", "over", "under",
+    "between", "during", "before", "after", "within", "without", "while",
+    "then", "than", "there", "here", "where", "when", "what", "which",
+    "whose", "why", "again", "still", "just", "only", "very", "much",
+    "many", "both", "such", "own", "same", "so", "no", "yes",
+}
+ENGLISH_MIN_SHARE = 0.10
+
 CATEGORIES = [
     "Software Development", "Design", "Marketing", "Sales",
     "Customer Support", "Product", "Data", "DevOps", "Writing",
@@ -271,14 +343,32 @@ EXTRACT_USER = (
     "Extract the job posting fields from the raw text below. Reply with ONLY a JSON object:\n"
     '{{"title": string (<=120 chars), "company": string (<=80 chars), "location": string (<=90 chars), '
     '"salary": string (<=40 chars, empty if unknown), "category": one of the categories below, '
-    '"tags": array of up to 8 short skill strings, "description": one clean English paragraph '
-    '(max 80 words) describing the role}}\n'
+    '"tags": array of up to 8 short skill strings}}\n'
     "Every value must be in ENGLISH (translate Arabic/French/other source languages).\n"
     "Category must be exactly one of: {categories}.\n"
+    "The posting's own text is carried separately — do NOT summarize, rewrite or translate it.\n"
     "Raw text:\n{raw}"
 )
-POLISH_SYSTEM = ("You rewrite job descriptions. Reply with ONE clean English paragraph (max 80 words) "
-                 "describing the role. No lists, no headers, no commentary.")
+# v6.77.0 — THE REVIEW PROMPT. The AI reads a candidate and says whether it
+# is a real vacancy. It can only refuse a row: an 'ok' verdict never waves a
+# row past the deterministic rules (words, language, link), it only lifts the
+# word floor from 200 to 120 for aggregator-sourced rows. 'When in doubt,
+# reject' is the standing instruction — a false refusal costs one row; a
+# false acceptance costs a policy strike.
+REVIEW_SYSTEM = "You output only valid JSON. No prose, no markdown fences."
+REVIEW_USER = (
+    "You review candidate job listings before they are published. For each candidate decide: "
+    "is this a REAL, current, individual job vacancy a person can apply to?\n"
+    "Reject (kind is one of not_a_job, scam, mlm, pay_to_apply, adult, gambling, drugs, weapons, "
+    "hate, illegal, other) when the candidate is any of: a course, training or certification ad; "
+    "a generic careers page with no specific role; a staffing-agency bait listing; a duplicated or "
+    "syndicated spam post; an offer that charges the applicant; gambling, adult or illegal work; "
+    "a job board landing page rather than one posting; or anything you cannot verify as one real "
+    "vacancy. When in doubt, reject.\n"
+    "Reply with ONLY a JSON object mapping each id to a verdict:\n"
+    '{{"<id>": {{"verdict": "ok"|"reject", "kind": "job" when ok, else the kind above}}}}\n'
+    "Candidates (id, title, company, apply host, the posting's own text):\n{rows}"
+)
 
 
 def guess_category(title: str, extra: str = "") -> str:
@@ -288,6 +378,90 @@ def guess_category(title: str, extra: str = "") -> str:
         if any(k in text for k in keywords):
             return cat
     return "Other"
+
+
+def host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return (urlsplit(str(url or "").strip()).hostname or "").lower().rstrip(".") or ""
+    except ValueError:
+        return ""
+
+
+def redirect_hop(url: str) -> str:
+    """v6.77.0 — the hop host a link goes through, or '' when the link is a
+    source page. Mirrors listing_standard.js REDIRECT_HOP_HOSTS (plus the
+    google.com/url redirector)."""
+    host = host_of(url)
+    if not host:
+        return ""
+    for h in REDIRECT_HOP_HOSTS:
+        if host == h or host.endswith("." + h):
+            return host
+    if (host == "google.com" or host.endswith(".google.com")) and re.match(r"https?://[^/]+/url[?/]", str(url)):
+        return host
+    return ""
+
+
+def employer_controlled(url: str) -> bool:
+    """v6.77.0 — True when the page behind the link is one the EMPLOYER
+    controls: an ATS board, or a domain that is neither an aggregator nor a
+    redirect hop. Mirrors listing_standard.js employerControlledUrl (the
+    jobs./careers. subdomain exception the edge's companySiteFromUrl makes
+    is KEPT here — boards.greenhouse.io and jobs.lever.co are the feeds'
+    own links)."""
+    host = host_of(url)
+    if not host or redirect_hop(url):
+        return False
+    for h in ATS_HOSTS:
+        if host == h or host.endswith("." + h):
+            return True
+    if not host.startswith(("jobs.", "careers.", "boards.")):
+        for h in AGGREGATOR_HOSTS:
+            if host == h or host.endswith("." + h):
+                return False
+    return "." in host
+
+
+def html_to_text(raw: str) -> str:
+    """v6.77.0 — HTML to plain text with paragraph breaks kept: block
+    closers and <br> become newlines, entities decode AFTER the tags strip,
+    and the whole is capped at STANDARD_DESC_CAP. The stored description on
+    the site is built from exactly this shape — a posting's paragraphs must
+    survive to the page."""
+    if not raw:
+        return ""
+    text = str(raw)
+    text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
+    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</(?:p|div|li|h[1-6]|ul|ol|section|article|tr|blockquote)>", "\n", text, flags=re.I)
+    text = re.sub(r"<li[^>]*>", "\n* ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"\r\n?", "\n", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()[:STANDARD_DESC_CAP]
+
+
+def word_count(text: str) -> int:
+    return len((text or "").split()) if (text or "").strip() else 0
+
+
+def looks_english(text: str) -> bool:
+    """v6.77.0 — the board's language gate (mirrors listing_standard.js
+    looksEnglish): Latin-script dominant and enough function-word hits. A
+    posting in another language is refused, not machine-translated — the
+    translation lane the v6.16.2 doctrine ran is retired for new rows."""
+    if not text:
+        return False
+    tokens = re.findall(r"[a-zA-Z][a-zA-Z'’-]*", text)
+    if not tokens:
+        return False
+    hits = sum(1 for t in tokens if t.lower() in ENGLISH_STOPWORDS)
+    return hits / len(tokens) >= ENGLISH_MIN_SHARE
 
 
 def clean(text, limit: int) -> str:
@@ -369,6 +543,11 @@ class ProviderPool:
                                   "key_errors": 0, "parked": False, "slots": {}}
         self.enrich = {"calls": 0, "ok": 0}
         self.polish = {"calls": 0, "ok": 0, "dead_models": []}
+        # v6.77.0 — the review lane's counters (the polish lane is retired).
+        self.review = {"calls": 0, "ok": 0, "reject": 0, "unreviewed": 0}
+        # The provider that answered the last chat() call (its id is what a
+        # review verdict's `by` must name — "pool" is not a provider).
+        self.answered_by: str | None = None
 
     # -- slot bookkeeping ---------------------------------------------------
     def _slot(self, pid: str, idx: int) -> dict:
@@ -500,6 +679,7 @@ class ProviderPool:
                     self.pos[pid] = idx
                     self.fails[pid] = 0
                     answered = True
+                    self.answered_by = pid
                     return text
             if not answered:
                 self.fails[pid] = self.fails.get(pid, 0) + 1
@@ -513,83 +693,59 @@ class ProviderPool:
     def report(self) -> dict:
         providers = {p: s for p, s in self.stats.items() if s["calls"] or s["parked"]}
         return {"providers": providers, "polish": self.polish, "enrich": self.enrich,
-                "at": int(time.time() * 1000)}
+                "review": self.review, "at": int(time.time() * 1000)}
 
 
-# ── Workers AI REST polish (the CF_API_TOKEN fallback lane) ────────────────
+# ── v6.77.0 — THE REVIEW LANE (the polish lane's replacement) ─────────────
+# The old polish lane rewrote descriptions the site no longer accepts: a
+# machine-written 80-word paragraph is exactly what Google's "low-value
+# content" rejection named. The AI's job for a new row is now REVIEW —
+# is this a real vacancy? — and the posting's own text ships unmodified.
+# The CF REST lane and its model ladder are retired with it; CF_ACCOUNT_ID/
+# CF_API_TOKEN stay read (a stale secret never crashes the run) but unused.
 
-_dead_models: set[str] = set()  # 410/404 answers — retired for this run
+_dead_models: set[str] = set()  # kept in the report shape (always empty now)
 
 
-def _cf_chain() -> list[str]:
-    chain = [CF_MODEL] + CF_POLISH_CHAIN
-    out, seen = [], set()
-    for m in chain:
-        if m not in seen:
-            seen.add(m)
-            if m not in _dead_models:
-                out.append(m)
+def _review_candidates(rows: list[dict], pool: ProviderPool, deadline: float) -> dict:
+    """One batched AI review. `rows` are candidate dicts (job + _id). Returns
+    {id: {"verdict": "ok"|"reject", "kind": str, "by": provider_id}} — ids
+    missing from the answer are UNREVIEWED (the row waits for the next run;
+    the verdict that waved it through is never guessed). A provider that
+    answered nothing returns {}; so does one the edge would not accept as the
+    author of a review (the verdict is then worthless there)."""
+    pool.answered_by = None
+    if not rows or not pool.chains:
+        return {}
+    lines = []
+    for r in rows:
+        snippet = html_to_text(r.get("description") or "").replace("\n", " ")
+        lines.append(f'id {r["_id"]} · title: {r["title"][:90]}\n'
+                     f'company: {r["company"][:60]} · apply host: {host_of(r["url"])}\n'
+                     f'text: {snippet[:700]}')
+    pool.review["calls"] += 1
+    text = pool.chat(REVIEW_SYSTEM,
+                     REVIEW_USER.format(rows="\n\n".join(lines)),
+                     want_json=True, deadline=deadline)
+    if not text:
+        return {}
+    by = pool.answered_by
+    if by not in REVIEW_PROVIDERS:
+        return {}
+    data = extract_json(text)
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for rid, v in data.items():
+        if not isinstance(v, dict):
+            continue
+        verdict = v.get("verdict")
+        kind = str(v.get("kind") or "").lower()
+        if verdict == "ok" and kind == "job":
+            out[str(rid)] = {"verdict": "ok", "kind": "job", "by": by}
+        elif verdict == "reject" and re.fullmatch(r"[a-z_]{1,24}", kind):
+            out[str(rid)] = {"verdict": "reject", "kind": kind, "by": by}
     return out
-
-
-def cf_polish(job: dict) -> bool:
-    """The pre-v6.34 lane, kept as the final fallback: Workers AI REST,
-    off the edge's request wall. A 410/404 answer retires the model for
-    the rest of the run (the 2026-11-24 kimi incident)."""
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-        return False
-    for model in _cf_chain():
-        try:
-            resp = requests.post(
-                f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{model}",
-                headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
-                json={"messages": [
-                    {"role": "system", "content": POLISH_SYSTEM},
-                    {"role": "user", "content": f"Title: {job['title']}\nCompany: {job['company']}\nRaw description: {job['description'][:1200]}"},
-                ]},
-                timeout=HTTP_TIMEOUT,
-            )
-            if resp.status_code in (404, 410):
-                _dead_models.add(model)
-                print(f"    polish model retired ({resp.status_code}): {model} — trying next", file=sys.stderr)
-                continue
-            resp.raise_for_status()
-            text = clean((resp.json().get("result") or {}).get("response") or "", 600)
-            if len(text) > 60:
-                job["description"] = text
-                return True
-            return False
-        except Exception as exc:  # noqa: BLE001 — polish is best-effort
-            # v6.35.0 — audit M32: requests exception text embeds the full
-            # REST URL (the CF account id rides it) — never print it to
-            # the PUBLIC Actions logs; the exception class is enough.
-            # (v6.35.1 — external-audit catch: the binding was dropped in
-            # v6.35.0 while the reference stayed — a NameError in the
-            # handler that masked the original polish failure.)
-            print(f"    cf polish failed ({job['url'][:60]}): {type(exc).__name__}", file=sys.stderr)
-            return False
-    return False
-
-
-def ai_polish(job: dict, pool: ProviderPool, deadline: float) -> None:
-    """Rewrite a messy description. POOL FIRST (the site's own keys),
-    then the CF REST fallback, then ship unpolished — never fail a row."""
-    if len(job["description"]) > 150 and job["description"].endswith((".", "!", "?")):
-        return  # already a clean sentence-shaped description
-    pool.polish["calls"] += 1
-    if time.time() <= deadline:
-        text = pool.chat(POLISH_SYSTEM,
-                         f"Title: {job['title']}\nCompany: {job['company']}\n"
-                         f"Raw description: {job['description'][:1200]}",
-                         deadline=deadline)
-        if text:
-            text = clean(text, 600)
-            if len(text) > 60:
-                job["description"] = text
-                pool.polish["ok"] += 1
-                return
-    if cf_polish(job):
-        pool.polish["ok"] += 1
 
 
 # ── Shared fetch / parse helpers ───────────────────────────────────────────
@@ -823,12 +979,26 @@ def valid_http_url(url) -> bool:
 
 
 def map_job(title, company, url, location="", description="", salary="", tags=None,
-            category_hint="", date=None) -> dict | None:
+            category_hint="", date=None, review=None, structured=None) -> dict | None:
+    """v6.77.0 — the row carries the SOURCE'S OWN TEXT (whole, capped at
+    STANDARD_DESC_CAP) and nothing the AI wrote: no summary, no rewritten
+    paragraph, no title fallback. A redirect-hop link yields nothing — such
+    a row ships nothing rather than a page Google cannot attribute. `review`
+    is the AI verdict ({v:1, verdict, kind, by}) when one was obtained;
+    `structured` carries addressCountry / dates lifted from the source
+    page's own JobPosting JSON-LD, if the page was fetched."""
     title, company, url = clean(title, 120), clean(company, 80), (url or "").strip()
     if not (title and company and valid_http_url(url)):
         return None
+    if redirect_hop(url):
+        return None
     if date is not None and not is_fresh(date):
         return None
+    desc = html_to_text(description)
+    if structured:
+        # the page's own structured data fills what the feed lacked
+        if structured.get("country") and not (location or "").strip():
+            location = structured["country"]
     return {
         "title": title,
         "company": company,
@@ -836,9 +1006,11 @@ def map_job(title, company, url, location="", description="", salary="", tags=No
         "location": clean(location, 90) or "Worldwide",
         "country_code": country_from_location(location),
         "category": guess_category(title, category_hint),
-        "description": clean(description, 600) or f"{title} at {company}.",
+        "description": desc,
         "salary_range": clean(salary, 40) or "N/A",
         "tags": [clean(t, 30) for t in (tags or []) if clean(t, 30)][:8],
+        # the review verdict rides the row to the edge's standard gate
+        **({"review": review} if review else {}),
     }
 
 
@@ -916,6 +1088,8 @@ def _rss_items_et(root):
     # every feed-shaped source (stale postings ingested as "newest": the
     # edge stamps created_at=now). is_fresh admits unparseable dates, so
     # garbage-date feeds keep working.
+    # (Back-ported to the private repo with v6.77.0: this fix and the two
+    # below had been applied to the public cron repo's copy only.)
     date_tags = ("pubdate", "published", "updated", "date")
     items = []
     for el in root.iter():
@@ -1031,24 +1205,74 @@ def geo_hint_from_channel(channel_title: str) -> str:
     return ""
 
 
-def labeled_bits(meta: dict, geo_hint: str) -> str:
-    """The 'Field: value' grammar every structured source uses (feed.js
-    v6.2.1: unlabeled joins made country/salary extraction unreliable)."""
-    bits = []
-    loc = (meta.get("region") or meta.get("location")
-           or ((meta.get("city") + ", " + meta["country"]) if meta.get("city") and meta.get("country") else "")
-           or meta.get("country") or meta.get("city") or geo_hint)
-    if loc:
-        bits.append("Location: " + clean(loc, 90))
-    if meta.get("type"):
-        bits.append("Type: " + clean(meta["type"], 30))
-    if meta.get("salary"):
-        bits.append("Salary: " + clean(meta["salary"], 40))
-    if meta.get("categories"):
-        bits.append("Keywords: " + clean(", ".join(meta["categories"]), 200))
-    if meta.get("skills"):
-        bits.append("Skills: " + clean(meta["skills"], 160))
-    return " · ".join(bits)
+# v6.77.0 — labeled_bits is RETIRED: the machine-assembled "Location: … ·
+# Type: …" prefix is exactly the glue the old AI prompt re-assembled, and a
+# listing page must carry the posting's own text, not a field dump. The
+# location/salary/category values still ride their own row fields and the
+# row's structured data.
+
+
+# ── v6.77.0 — the source-page fetch lane ────────────────────────────────────
+# A feed item whose own text is too short to describe the role (the RSS
+# teasers, the ATS listings that ship no description) gets its source page
+# fetched ONCE and its own JobPosting JSON-LD read: the description,
+# addressCountry and dates the PUBLISHER wrote. Capped and best-effort —
+# a page that 403s or carries no structured data leaves the row as it was
+# (it will fail the word floor honestly).
+PAGE_FETCH_LIMIT = int(os.environ.get("PAGE_FETCH_LIMIT") or 30)
+PAGE_FETCH_BUDGET_S = 45   # wall clock for the whole fetch lane
+PAGE_MARK = "\u00A0"       # never in real text — marks a fetched description
+
+
+def structured_job(page_html: str) -> dict | None:
+    """Read the page's own JobPosting JSON-LD. Returns
+    {description, country, valid_through, date_posted} or None — only what
+    the publisher wrote; nothing is guessed."""
+    if not page_html:
+        return None
+    for m in re.finditer(
+            r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>',
+            page_html, re.I):
+        try:
+            node = json.loads(m.group(1).strip())
+        except Exception:  # noqa: BLE001 — a broken block is skipped, not fatal
+            continue
+        nodes = node if isinstance(node, list) else [node]
+        for n in nodes:
+            if not isinstance(n, dict) or not n.get("@type"):
+                continue
+            types = n["@type"] if isinstance(n["@type"], list) else [n["@type"]]
+            if not any(str(t).lower() == "jobposting" for t in types):
+                continue
+            loc = n.get("jobLocation") or {}
+            if isinstance(loc, list):
+                loc = loc[0] if loc else {}
+            addr = (loc or {}).get("address") or {}
+            if isinstance(addr, list):
+                addr = addr[0] if addr else {}
+            return {
+                "description": html_to_text(str(n.get("description") or "")),
+                "country": clean((addr or {}).get("addressCountry"), 60),
+                "valid_through": clean(n.get("validThrough"), 40),
+                "date_posted": clean(n.get("datePosted"), 40),
+            }
+    return None
+
+
+def fetch_structured(url: str, timeout_budget: float) -> dict | None:
+    """Fetch the source page once and read its JobPosting JSON-LD. A fetch
+    failure answers None (the row keeps its feed text and fails the word
+    floor honestly if it must)."""
+    if time.time() > timeout_budget:
+        return None
+    try:
+        r = _get_with_ua_retry(url)
+        if r.status_code != 200:
+            return None
+        body = r.text[:MAX_BODY_BYTES]
+        return structured_job(body)
+    except Exception:  # noqa: BLE001 — the page is best-effort enrichment
+        return None
 
 
 # ── Feed mappers ───────────────────────────────────────────────────────────
@@ -1072,17 +1296,22 @@ def source_rss_generic(url: str):
         title, link = clean(it["title"], 160), it["link"]
         if not (title and link):
             continue
+        if redirect_hop(link):
+            continue  # v6.77.0 — a redirect hop names no publisher
         meta = it["meta"]
         company = clean(meta.get("company"), 80) or slug_company(link)
         head, tail = ("", title)
         if not company:
             head, tail = split_title_company(title)
             company, title = head, tail
-        desc = "\n".join(b for b in [labeled_bits(meta, geo_hint),
-                                     clean(it["description"], 1600)] if b)[:2000]
+        # v6.77.0 — the SOURCE'S OWN text, whole: the machine-assembled
+        # "Location: … · Type: …" prefix is dropped (that is what the AI
+        # prompt used to re-assemble); the location/salary still ride their
+        # own row fields. Paragraph breaks survive; the cap is the edge's.
+        desc = html_to_text(it["description"])
         yield raw_item(title, company, link, meta.get("location") or geo_hint, desc,
-                       meta.get("salary"), meta.get("categories", [])[:4],
-                       " ".join(meta.get("categories", [])[:4]), it.get("date") or None)
+                      meta.get("salary"), meta.get("categories", [])[:4],
+                      " ".join(meta.get("categories", [])[:4]), it.get("date") or None)
 
 
 def source_json_api(url: str):
@@ -1114,9 +1343,9 @@ def source_json_api(url: str):
         if not salary and (j.get("salaryMin") or j.get("salaryMax")):
             salary = f"{j.get('salaryCurrency') or 'USD'} {j.get('salaryMin') or '?'}-{j.get('salaryMax') or '?'}" \
                      + (f" / {j.get('salaryPeriod')}" if j.get("salaryPeriod") else "")
-        desc = "\n".join(b for b in [" · ".join(bits),
-                                     clean(j.get("jobExcerpt") or j.get("summary"), 600),
-                                     clean(j.get("jobDescription") or j.get("description"), 1600)] if b)[:2000]
+        # v6.77.0 — the source's own text, whole (no machine prefix, no
+        # excerpt+description glue: the description IS the posting).
+        desc = html_to_text(j.get("jobDescription") or j.get("description") or "")
         tags = j.get("tags") if isinstance(j.get("tags"), list) else []
         yield raw_item(title, company, url_j, j.get("jobGeo") or j.get("candidate_location") or j.get("location"),
                        desc, salary, tags[:8], " ".join(x for x in [industry, j.get("jobCategory") or ""] if x),
@@ -1138,33 +1367,40 @@ def source_remotive(url: str = "https://remotive.com/api/remote-jobs", limit: in
             bits.append("Salary: " + clean(j["salary"], 40))
         if isinstance(j.get("tags"), list) and j["tags"]:
             bits.append("Skills: " + clean(", ".join(j["tags"]), 220))
-        desc = "\n".join(b for b in [" · ".join(bits), clean(j.get("description"), 1600)] if b)[:2000]
+        desc = html_to_text(j.get("description") or "")
         yield raw_item(j.get("title"), j.get("company_name"), j.get("url"),
                        j.get("candidate_required_location"), desc, j.get("salary"),
                        (j.get("tags") or [])[:8], j.get("category"), j.get("publication_date"))
 
 
 def source_greenhouse(board: str):
-    data = fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs")
+    """Greenhouse's jobs list carries no text; `?content=true` returns each
+    posting's own full description. v6.77.0 — the descriptions are carried
+    whole (html_to_text keeps the paragraphs); the feed's own content flag
+    is the difference between a thin row and an admissible one."""
+    data = fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs",
+                      {"content": "true"})
     for j in (data.get("jobs") or [])[:MAX_PER_SOURCE]:
         yield raw_item(j.get("title"), j.get("company_name") or board, j.get("absolute_url"),
-                       (j.get("location") or {}).get("name"), "", "", [], "software",
-                       j.get("first_published"))
+                       (j.get("location") or {}).get("name"),
+                       html_to_text(j.get("content") or ""), "", [],
+                       "software", j.get("first_published"))
 
 
 def source_lever(company: str):
-    """lever (v6.34.0): api.lever.co/v0/postings/{company}?mode=json —
-    the edge's Lever adapter shape: text/hostedUrl/categories.location/
-    commitment/team + createdAt (epoch ms). The API answers a bare
-    array; an error dict (bad board, 429 JSON) must not crash the walk."""
+    """lever (v6.34.0): api.lever.co/v0/postings/{company}?mode=json — the
+    edge's Lever adapter shape. v6.77.0 — descriptionPlain (the posting's
+    own plain text) is carried whole; the lists/descriptions HTML field
+    would duplicate it. An error dict (bad board, 429 JSON) must not crash
+    the walk."""
     data = fetch_json(f"https://api.lever.co/v0/postings/{company}", {"mode": "json"})
     for j in (data if isinstance(data, list) else [])[:MAX_PER_SOURCE]:
         if not isinstance(j, dict):
             continue
         cats = j.get("categories") or {}
         yield raw_item(j.get("text"), company, j.get("hostedUrl"),
-                       cats.get("location"), "", "", [], cats.get("team"),
-                       j.get("createdAt"))
+                       cats.get("location"), html_to_text(j.get("descriptionPlain") or ""),
+                       "", [], cats.get("team"), j.get("createdAt"))
 
 
 # QPS pacing for the discovery lanes (zai free tier: ONE concurrent
@@ -1400,14 +1636,15 @@ def feed_endpoint_jobs(url: str):
                 title, link = clean(it["title"], 160), it["link"]
                 if not (title and link):
                     continue
+                if redirect_hop(link):
+                    continue  # v6.77.0 — a redirect hop names no publisher
                 meta = it["meta"]
                 company = clean(meta.get("company"), 80) or slug_company(link)
                 head, tail = ("", title)
                 if not company:
                     head, tail = split_title_company(title)
                     company, title = head, tail
-                desc = "\n".join(b for b in [labeled_bits(meta, ""),
-                                             clean(it["description"], 1600)] if b)[:2000]
+                desc = html_to_text(it["description"])
                 yield raw_item(title, company, link, meta.get("location"), desc,
                                meta.get("salary"), meta.get("categories", [])[:4], "",
                                it.get("date") or None)
@@ -1482,7 +1719,7 @@ def source_remoteok():
             continue
         salary = f"${j.get('salary_min')}-${j.get('salary_max')}" if j.get("salary_min") and j.get("salary_max") else ""
         yield raw_item(j.get("position"), j.get("company"), j.get("url"), j.get("location"),
-                       clean(j.get("description"), 1600), salary, (j.get("tags") or [])[:8],
+                       html_to_text(j.get("description") or ""), salary, (j.get("tags") or [])[:8],
                        " ".join((j.get("tags") or [])[:5]), j.get("date") or j.get("epoch"))
 
 
@@ -1574,8 +1811,10 @@ def load_feeds(cfg: dict | None) -> list[dict]:
 
 def enrich_row(raw: dict, pool: ProviderPool, deadline: float) -> dict | None:
     """The messy-source lane (what the website does with its AI pool):
-    extract title/company/location/salary/category/tags + an English
-    description from raw posting text. Rows without this stay dropped —
+    extract title/company/location/salary/category/tags from raw posting
+    text. v6.77.0 — the description is NO LONGER the model's to write: the
+    row keeps its own raw text (carried whole by map_job), and the prompt
+    extracts the structured fields only. Rows without this stay dropped —
     the site's own pipeline has the same company-required contract."""
     pool.enrich["calls"] += 1
     if time.time() > deadline:
@@ -1593,7 +1832,7 @@ def enrich_row(raw: dict, pool: ProviderPool, deadline: float) -> dict | None:
         return None
     job = map_job(data.get("title") or raw["title"], data.get("company"), raw["url"],
                   data.get("location") or raw["location"],
-                  data.get("description") or raw["description"],
+                  raw["description"],
                   data.get("salary") or raw["salary"],
                   data.get("tags") if isinstance(data.get("tags"), list) else raw["tags"],
                   data.get("category") or raw["category_hint"], None)
@@ -1604,17 +1843,26 @@ def enrich_row(raw: dict, pool: ProviderPool, deadline: float) -> dict | None:
     return job
 
 
-def post_pool_report(report: dict) -> None:
+def post_pool_report(report: dict, rejected: list[str] | None = None) -> None:
     """Run-end telemetry: the per-provider/per-slot verdicts land in
     ai_pool_state.scraper_pool on the edge (the admin AI-status panel
-    renders them). Best-effort — never fails the run."""
+    renders them). v6.77.0 — `rejected` carries the urls the run itself
+    refused (an AI 'reject' verdict, or a posting that stayed too short
+    after the source page was read): the edge hashes them into its
+    rejection memory so the next run skips them before spending a page
+    fetch or a review. Best-effort — never fails the run."""
+    payload = {"pool_report": report}
+    if rejected:
+        payload["rejected"] = rejected[:500]
     try:
         resp = SESSION.post(f"{SITE_URL}/api/ingest",
                             headers={"Authorization": f"Bearer {INGEST_SECRET}"},
-                            json={"pool_report": report}, timeout=30)
+                            json=payload, timeout=30)
         merged = ""
         try:
             merged = f", {resp.json().get('merged')} providers merged"
+            if rejected:
+                merged += f", {resp.json().get('rejected_remembered') or 0} rejected remembered"
         except Exception:  # noqa: BLE001
             pass
         print(f"pool report: HTTP {resp.status_code}{merged}")
@@ -1646,18 +1894,31 @@ def main() -> int:
     cfg = fetch_config()
     feeds = load_feeds(cfg)
     # v6.35.1 — the config channel ships the site's recent stored urls so
-    # AI is spent only on genuinely new rows (see the enrich/polish gates).
+    # AI is spent only on genuinely new rows (see the enrich/review gates).
     known_urls: set[str] = set((cfg or {}).get("known_urls") or [])
+    # v6.77.0 — the REJECTION MEMORY: urls the site (or a previous run)
+    # refused, as 16-hex sha256 prefixes. A candidate whose hash matches is
+    # skipped BEFORE a page fetch or a review is spent on it.
+    rejected_hashes: set[str] = set((cfg or {}).get("rejected_urls") or [])
     pool = ProviderPool((cfg or {}).get("pool"))
     if cfg and cfg.get("pool"):
         print("pool: " + ", ".join(f"{p}×{len(ks)}" for p, ks in sorted(cfg["pool"].items())))
     else:
         print("pool: no provider keys configured — AI lanes idle (structured feeds unaffected)")
+    if rejected_hashes:
+        print(f"rejection memory: {len(rejected_hashes)} refused url hash(es) from the site")
+    if DRY_RUN:
+        print("DRY RUN: fetch + review + measure only — nothing ships")
+
+    def url_hash(url: str) -> str:
+        import hashlib
+        return hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
 
     seen_urls: set[str] = set()
     all_jobs: list[dict] = []
     enrich_queue: list[dict] = []
     failures: list[str] = []
+    hop_dropped = mem_skipped = 0
 
     for feed in feeds:
         sid = feed.get("id") or feed.get("type")
@@ -1665,6 +1926,14 @@ def main() -> int:
         try:
             for raw in feed_to_jobs(feed, pool):
                 if not raw["url"] or raw["url"] in seen_urls:
+                    continue
+                if redirect_hop(raw["url"]):
+                    hop_dropped += 1  # v6.77.0 — a redirect hop ships nothing
+                    seen_urls.add(raw["url"])
+                    continue
+                if url_hash(raw["url"]) in rejected_hashes:
+                    mem_skipped += 1
+                    seen_urls.add(raw["url"])
                     continue
                 if raw["company"]:
                     job = map_job(raw["title"], raw["company"], raw["url"], raw["location"],
@@ -1689,7 +1958,7 @@ def main() -> int:
             print(f"  source {sid} FAILED: {safe_exc}", file=sys.stderr)
         print(f"{sid}: {got} jobs" + (f", {enqueued} queued for AI enrich" if enqueued else ""))
 
-    # ── AI phase (bounded by ENRICH_LIMIT/POLISH_LIMIT + wall clock) ──────
+    # ── AI phase (bounded by ENRICH_LIMIT/REVIEW_LIMIT + wall clock) ──────
     # THE LIVE 2026-11-24 LESSON: one bad row in this loop killed the whole
     # run (KeyError on the prompt template) AFTER the feeds were already
     # scraped — every per-row AI op is now individually guarded so a bug
@@ -1729,30 +1998,145 @@ def main() -> int:
         print(f"enrich: {enriched}/{min(len(enrich_queue), ENRICH_LIMIT)} rows extracted, "
               f"{skipped} dropped" + (f", {enrich_errors} errors" if enrich_errors else ""))
 
-    # v6.35.1 — external-audit "dedup after AI" finding: polish only
-    # genuinely NEW rows — a known url's polished description is already
-    # stored on the site; re-polishing it every run is a pure credit burn.
-    # (Known rows still ship — the edge's UNIQUE contract dedupes.)
-    thin = [j for j in all_jobs if len(j["description"]) < 120
-            and j["url"] not in known_urls][:POLISH_LIMIT]
-    polished = 0
-    for job in thin:
-        try:
-            ai_polish(job, pool, deadline)
-            polished += 1 if len(job["description"]) >= 120 else 0  # v6.35.0 — count only real polish (the old `or pool.polish["ok"]` over-counted failures)
-        except Exception as exc:  # noqa: BLE001 — polish is best-effort per row
-            print(f"    polish failed ({job['url'][:60]}): {exc}", file=sys.stderr)
+    # ── v6.77.0 — THE LISTING STANDARD, scraper side ──────────────────────
+    # Stage A: the source-page fetch lane. A row whose own text cannot
+    # describe the role (the RSS teasers, the thin feeds) gets its source
+    # page fetched ONCE and its own JobPosting JSON-LD read. The row keeps
+    # its feed text when the page answers nothing (a fetch failure is never
+    # a refusal — see stage C). `_page_read` marks a row whose page was
+    # actually fetched AND answered: only such a row's too-short refusal is
+    # stable; a fetch failure returns next run.
+    fetched_ok = fetched_fail = fetched_none = 0
+    thin = [j for j in all_jobs if word_count(j["description"]) < STANDARD_MIN_WORDS
+            and j["url"] not in known_urls]
+    fetch_budget = time.time() + PAGE_FETCH_BUDGET_S
+    fetched = 0
+    for job in thin[:PAGE_FETCH_LIMIT]:
+        structured = fetch_structured(job["url"], fetch_budget)
+        fetched += 1
+        if structured is None:
+            fetched_fail += 1
+            continue
+        job["_page_read"] = True  # the page answered; its text is what it is
+        text = structured.get("description") or ""
+        if word_count(text) >= STANDARD_MIN_WORDS:
+            job["description"] = text
+            fetched_ok += 1
+            # the page's own country fills a row that lacks one
+            if structured.get("country") and job["location"] == "Worldwide":
+                job["location"] = structured["country"]
+                job["country_code"] = country_from_location(structured["country"])
+        else:
+            fetched_none += 1  # the page was read; its own text is too short
+    if fetched:
+        print(f"page fetch: {fetched_ok} row(s) gained their posting's full text, "
+              f"{fetched_fail} fetch failure(s), {fetched_none} too short")
 
-    print(f"\ntotal: {len(all_jobs)} unique jobs, {len(failures)} failed sources, "
-          f"{enriched} AI-enriched, {pool.polish['ok']}/{len(thin)} polished")
-    if not all_jobs:
+    # Stage B: the AI review. Every genuinely NEW candidate is read by the
+    # pool in batches; an 'ok' verdict lifts the word floor from 200 to 120
+    # for a row whose link no employer controls. Missing ids are unreviewed
+    # (the row waits for the next run). Known urls are not reviewed — the
+    # site already has them.
+    review_pool = [j for j in all_jobs if j["url"] not in known_urls]
+    reviewed = 0
+    for i in range(0, len(review_pool), REVIEW_BATCH):
+        batch = review_pool[i:i + REVIEW_BATCH]
+        if reviewed >= REVIEW_LIMIT:
+            break
+        for k, j in enumerate(batch):
+            j["_id"] = str(i + k)
+        try:
+            verdicts = _review_candidates(batch, pool, deadline)
+        except Exception as exc:  # noqa: BLE001 — one bad review never kills the ship
+            print(f"    review failed ({exc})", file=sys.stderr)
+            continue
+        for j in batch:
+            v = verdicts.get(j["_id"])
+            if v is None:
+                pool.review["unreviewed"] += 1
+                continue
+            # `by` names the provider that actually read the batch — the
+            # edge's normalizeReview refuses any other author.
+            j["review"] = {"v": 1, "verdict": v["verdict"], "kind": v["kind"], "by": v["by"]}
+            if v["verdict"] == "ok":
+                pool.review["ok"] += 1
+                reviewed += 1
+            else:
+                pool.review["reject"] += 1
+    if review_pool:
+        print(f"review: {pool.review['ok']} ok, {pool.review['reject']} rejected, "
+              f"{pool.review['unreviewed']} unreviewed "
+              f"(of {len(review_pool)} new candidate(s))")
+
+    # Stage C: the deterministic rules — words, language, link class.
+    # A refused row ships nothing. `refused_permanent` rows are stable
+    # refusals (an AI reject verdict, or too-short text AFTER a successful
+    # page fetch) — they enter the rejection memory. `refused_transient`
+    # rows (a fetch failure, the fetch lane's cap, an unreviewed row)
+    # return next run.
+    ship: list[dict] = []
+    refused_permanent: list[str] = []
+    refused_transient = 0
+    by_reason: dict[str, int] = {}
+    for j in all_jobs:
+        if j["url"] in known_urls:
+            ship.append(j)  # the site already holds it — the UNIQUE contract dedupes
+            continue
+        review = j.get("review") or {}
+        ok_verdict = review.get("verdict") == "ok"
+        reject_verdict = review.get("verdict") == "reject"
+        words = word_count(j["description"])
+        floor = STANDARD_MIN_WORDS if ok_verdict else STANDARD_MIN_WORDS_UNREVIEWED
+        reasons = []
+        if reject_verdict:
+            reasons.append("ai_rejected:" + review.get("kind", "other"))
+        if words < floor:
+            reasons.append("description_too_short" + ("" if ok_verdict else "_unreviewed"))
+        if not looks_english(j["description"]):
+            reasons.append("not_english")
+        if not employer_controlled(j["url"]) and not ok_verdict:
+            reasons.append("not_reviewed")
+        if reasons:
+            for r in reasons:
+                by_reason[r] = by_reason.get(r, 0) + 1
+            # a stable refusal: an AI reject, or too short with the source
+            # page read (its own text is what it is). A fetch failure or
+            # cap skip is transient — the next run re-reads the row.
+            stable = reject_verdict or (words < floor and j.get("_page_read"))
+            if stable:
+                refused_permanent.append(j["url"])
+            else:
+                refused_transient += 1
+            continue
+        ship.append(j)
+
+    # the review verdict rides only the rows that carry one
+    for j in ship:
+        j.pop("_id", None)
+        j.pop("_page_read", None)
+
+    print(f"\ntotal: {len(all_jobs)} unique jobs, {len(ship)} admissible, "
+          f"{len(refused_permanent) + refused_transient} below standard "
+          + (f"({', '.join(f'{k}×{v}' for k, v in sorted(by_reason.items()))})" if by_reason else "")
+          + f", {hop_dropped} redirect-hop link(s) dropped"
+          + (f", {mem_skipped} rejection-memory skip(s)" if mem_skipped else "")
+          + f", {len(failures)} failed sources")
+
+    # v6.77.0 — DRY RUN: everything above ran (feeds, page fetches, review,
+    # measurement); nothing ships and no pool report posts. The run exits 0
+    # with the measurement printed above.
+    if DRY_RUN:
+        print("DRY RUN complete — nothing shipped")
+        return 0
+
+    if not ship:
         # v6.35.0 — audit M28: post the pool report BEFORE the zero-jobs
         # return — when every enrich row fails (all keys dead, the exact
         # scenario the AI-status panel exists to surface) the per-slot
         # verdicts used to never ship.
         report = pool.report()
         report["polish"]["dead_models"] = sorted(_dead_models)[:8]
-        post_pool_report(report)
+        post_pool_report(report, refused_permanent)
         # v6.64.15 (external-audit finding 6): enrichment failures were
         # logged and counted but never entered the exit verdict — a run
         # whose every discovered job died in the AI lane (with no
@@ -1761,16 +2145,21 @@ def main() -> int:
         # has those rows); enrichment ERRORS now fail loud with exit 6 —
         # the lane is idempotent, the next scheduled run re-scans the same
         # feeds, and a red check here surfaces real loss, not noise.
+        # v6.77.0: an all-refused run is a CLEAN run — the gate did its job
+        # and the next scheduled run re-scans the feeds. Failures and
+        # enrich errors keep their loud codes.
         if failures:
             return 2
         if enrich_errors:
             print(f"zero jobs shipped; {enrich_errors} enrichment error(s) — failing the run", file=sys.stderr)
             return 6
+        if refused_permanent or refused_transient or hop_dropped:
+            print("zero admissible jobs — every candidate was refused by the listing standard (clean)")
         return 0
 
     stored = duplicates = rejected = 0
-    for i in range(0, len(all_jobs), MAX_BATCH):
-        batch = all_jobs[i:i + MAX_BATCH]
+    for i in range(0, len(ship), MAX_BATCH):
+        batch = ship[i:i + MAX_BATCH]
         resp = None
         out = {}
         # v6.35.0 — audit M27: a 429 (the edge enforces 20/min; the old
@@ -1815,7 +2204,7 @@ def main() -> int:
             stored += n
             duplicates += out.get("duplicates") or 0
             rejected += out.get("rejected") or 0
-            print(f"batch {i // MAX_BATCH + 1}/{(len(all_jobs) + MAX_BATCH - 1) // MAX_BATCH}: "
+            print(f"batch {i // MAX_BATCH + 1}/{(len(ship) + MAX_BATCH - 1) // MAX_BATCH}: "
                   f"+{n} stored, {out.get('duplicates') or 0} dup, {out.get('rejected') or 0} rejected"
                   + (f" [{out.get('error')}]" if out.get("error") else ""))
         else:
@@ -1844,13 +2233,17 @@ def main() -> int:
         time.sleep(3.2)  # v6.35.0 — ≥ the edge's 20/min ingest limiter (2s admitted 30/min and tail batches 429'd)
 
     # pool telemetry (best-effort, after the batches so a ship failure
-    # still exits with its loud code first)
+    # still exits with its loud code first). v6.77.0 — the stable refusals
+    # ride the same report so the edge remembers them (a refused url is
+    # not re-fetched and re-reviewed every 30 minutes).
     report = pool.report()
     report["polish"]["dead_models"] = sorted(_dead_models)[:8]
-    if any(s.get("calls") for s in report["providers"].values()) or report["polish"]["calls"] or report["enrich"]["calls"]:
-        post_pool_report(report)
+    if any(s.get("calls") for s in report["providers"].values()) or report["polish"]["calls"] or report["enrich"]["calls"] or report["review"]["calls"]:
+        post_pool_report(report, refused_permanent)
 
-    print(f"\nDONE: {stored} stored, {duplicates} duplicates, {rejected} rejected, {len(failures)} failed sources")
+    print(f"\nDONE: {stored} stored, {duplicates} duplicates, {rejected} rejected, "
+          f"{len(refused_permanent) + refused_transient} below standard "
+          f"({len(refused_permanent)} remembered), {len(failures)} failed sources")
     return 0
 
 

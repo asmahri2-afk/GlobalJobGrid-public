@@ -7,8 +7,9 @@
 # site schema (zero AI for JSON/ATS sources) and POSTs finished batches
 # to the site's structured ingest lane — the edge spends ONE request per
 # 50-job batch instead of ~50 subrequests + AI chains per cron cycle.
-# The optional Workers-AI polish (messy descriptions only) calls the
-# REST API directly, so it never touches the Workers request wall.
+# The AI phase reads candidates in batches (v6.77.0: a review verdict — is
+# this a real vacancy? — through the site's own provider pool; it no longer
+# writes descriptions, so the Workers AI REST polish lane is retired).
 #
 # SCHEDULE: every 30 minutes — THIS repo is the cron lane (unlimited
 # Actions minutes on public repos; the private source repo keeps a
@@ -25,11 +26,9 @@
 #                    (Cloudflare Pages env var, or the admin panel field —
 #                    the env var wins; set at least one).
 #   CRON_SECRET    — REQUIRED for the sync lane. Same value as the site's.
-#   CF_ACCOUNT_ID  — optional. Cloudflare account id, for AI polish.
-#   CF_API_TOKEN   — optional. Workers AI REST token (AI polish).
-#   CF_MODEL       — optional. Pin a polish model (default
-#                    llama-3.3-70b-instruct-fp8-fast + a fallback chain;
-#                    410/404 answers retire a model for the run).
+#   CF_ACCOUNT_ID  — unused since v6.77.0 (kept wired so a stale secret
+#   CF_API_TOKEN     never breaks a run: the AI polish lane they fed is
+#   CF_MODEL         retired — the AI now reviews, it never writes).
 #
 # THE SYNC LANE: this workflow ALSO knocks /api/cron?action=sb-sync
 # (Bearer CRON_SECRET) after shipping batches — the Supabase → D1
@@ -106,8 +105,10 @@ jobs:
       - name: Scrape feeds and ship batches
         # v6.34.0: the source list + the AI key pool come from the site's
         # config channel (GET /api/ingest?config=1) — the dashboard's own
-        # Data Sources list and AI Center keys. CF_* stays as the polish
-        # FALLBACK. The optional knobs cap the AI phase; SCRAPER_SEED pins
+        # Data Sources list and AI Center keys. CF_* is unused since
+        # v6.77.0 (the polish lane is retired) but stays wired: a stale
+        # secret is read and ignored, never a failed run. The optional
+        # knobs cap the AI phase; SCRAPER_SEED pins
         # the run's random feed order for reproducible tests.
         env:
           SITE_URL: ${{ vars.SITE_URL }}
