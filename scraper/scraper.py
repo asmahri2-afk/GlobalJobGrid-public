@@ -93,7 +93,6 @@ CF_POLISH_CHAIN = [
 
 MAX_BATCH = 50          # the API lane's hard cap (cron.js handleIngest)
 HTTP_TIMEOUT = 25
-POLISH_LIMIT = int(os.environ.get("POLISH_LIMIT") or 12)   # max AI polish calls per run
 ENRICH_LIMIT = int(os.environ.get("ENRICH_LIMIT") or 60)   # max AI extraction calls per run
 # (60 since v6.34.2: the v6.34.1 run finished 40/40 in seconds — the pool
 # has headroom, and 100 rows were being dropped with the tail lanes never

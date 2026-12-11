@@ -110,6 +110,10 @@ jobs:
         # secret is read and ignored, never a failed run. The optional
         # knobs cap the AI phase; SCRAPER_SEED pins
         # the run's random feed order for reproducible tests.
+        # v6.77.0 — SCRAPER_DRY_RUN (repo variable, any non-empty value
+        # such as "1"): the run fetches, reviews and measures but ships
+        # nothing; its log states the pass rate per rule. REVIEW_LIMIT caps
+        # the review calls (default 45). Leave both unset for normal runs.
         env:
           SITE_URL: ${{ vars.SITE_URL }}
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
@@ -117,8 +121,9 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_MODEL: ${{ vars.CF_MODEL || secrets.CF_MODEL }} # v6.75.0 — vars (the documented knob) with a secrets fallback; the header lists it under SECRETS, so either store works
           ENRICH_LIMIT: ${{ vars.ENRICH_LIMIT }}
-          POLISH_LIMIT: ${{ vars.POLISH_LIMIT }}
           AI_BUDGET_S: ${{ vars.AI_BUDGET_S }}
+          REVIEW_LIMIT: ${{ vars.REVIEW_LIMIT }}
+          SCRAPER_DRY_RUN: ${{ vars.SCRAPER_DRY_RUN }}
           SCRAPER_SEED: ${{ vars.SCRAPER_SEED }}
         run: python scraper/scraper.py
 
