@@ -1,5 +1,5 @@
 # ©️ Asmahri Abderrahman 2026. All rights reserved.
-"""Structured job feeds scraper (v6.64.15).
+"""Global Job Grid — structured job feeds scraper (v6.64.15).
 
 Runs on GitHub Actions (public-repo unlimited minutes). CONFIG-DRIVEN
 since v6.34.0: the source list AND the AI key pool come from the site —
@@ -73,11 +73,7 @@ from datetime import datetime, timezone
 
 import requests
 
-SITE_URL = (os.environ.get("SITE_URL") or "").rstrip("/")
-# PUBLIC COPY: no default URL — SITE_URL comes from the repo variable.
-if not SITE_URL:
-    print("FATAL: SITE_URL is not set (repo variable or env)", file=sys.stderr)
-    sys.exit(1)
+SITE_URL = (os.environ.get("SITE_URL") or "https://www.globaljobgrid.com").rstrip("/")
 INGEST_SECRET = os.environ.get("INGEST_SECRET") or ""
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID") or ""
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN") or ""
@@ -153,10 +149,11 @@ REVIEW_BATCH = 15          # candidates per review call (id, url host, text)
 # The provider ids the edge's normalizeReview accepts in `by` (a verdict
 # stamped with anything else is no review at all there). Must equal the
 # edge's REVIEW_PROVIDERS — pinned by the pool battery against the source.
-# v6.80.0: mistral/cerebras out (free tiers died Nov/Dec 2026), cohere/
-# sambanova/vikasit in — same ids as the edge's v6.80.0 REVIEW_PROVIDERS.
+# v6.81.0: sambanova out (card + prepaid credits — the v6.10 money rule),
+# bigmodel/gonka/modelscope/inpherio/bazaarlink in — same ids as the
+# edge's v6.81.0 REVIEW_PROVIDERS.
 REVIEW_PROVIDERS = frozenset(
-    ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "sambanova", "vikasit", "nvidia"])
+    ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "bigmodel", "gonka", "modelscope", "inpherio", "bazaarlink", "vikasit", "nvidia"])
 DRY_RUN = bool(os.environ.get("SCRAPER_DRY_RUN"))   # fetch + review, no ship
 # English test (the edge's looksEnglish): the share of tokens drawn from
 # the commonest English function words must reach this floor. Calibrated on
@@ -195,7 +192,7 @@ CATEGORY_KEYWORDS = {
     "Finance": ["finance", "accountant", "accounting", "bookkeep", "financial analyst", "payroll"],
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; job-feed-bot/6.34)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; GlobalJobGrid/6.34; +https://www.globaljobgrid.com)"}
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
@@ -328,11 +325,33 @@ PROVIDERS = {
                    # window closed 2026-10-22 — the :free id now 404s. The
                    # base id is the same model at list price.
                    "models": ["minimax/minimax-m3.1-flash", "google/gemma-4-31b-it:free"]},
-    # v6.80.0: the Cerebras slot moves to SambaNova (free tier applies when
-    # NO payment method is linked — re-verified 2026-12-14). All four chain
-    # members are Preview models; a 404 walks the ladder.
-    "sambanova": {"url": "https://api.sambanova.ai/v1/chat/completions",
-                  "models": ["gpt-oss-120b", "MiniMax-M3.1-Flash", "gemma-4-31B-it", "GLM-5.3"]},
+    # v6.81.0: the Zhipu/BigModel PERMANENT FREE Flash tier — the structural
+    # answer to the api.z.ai "Insufficient balance" 429 (same company,
+    # separate free-forever platform; open.bigmodel.cn, phone verify, no
+    # card). glm-4.7-flash leads; a 404/400 walks the ladder.
+    "bigmodel": {"url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+                 "models": ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"]},
+    # v6.81.0: the Gonka Broker open-source catalog — ≥1M tokens/month
+    # refreshed on the 1st (proxy.gonkabroker.com/v1, gnk-prx-… keys, no
+    # card). Catalog ids are Owner/Model strings; a 404 walks the ladder.
+    "gonka": {"url": "https://proxy.gonkabroker.com/v1/chat/completions",
+              "models": ["MiniMaxAI/MiniMax-M2.7", "deepseek-ai/DeepSeek-V4-Flash", "MiniMaxAI/MiniMax-M3.1-Flash"]},
+    # v6.81.0: Alibaba's ModelScope API-Inference — the largest free call
+    # quota in the pool (2,000 requests/day; phone-verify signup, often a
+    # Chinese number, no card). Catalog ids are Owner/Model strings.
+    "modelscope": {"url": "https://api-inference.modelscope.cn/v1/chat/completions",
+                   "models": ["Qwen/Qwen3.8-27B", "Qwen/Qwen3.5-35B-A3B", "ZhipuAI/GLM-5.2"]},
+    # v6.81.0: the Inpherio community Free* lane — UK decentralized GPU/Mac
+    # hosts, verified email only, no card, 25 free calls/day (the free
+    # traffic yields to paid traffic, so the ladder walks carry churn).
+    "inpherio": {"url": "https://inpherio.co.uk/v1/chat/completions",
+                 "models": ["qwen3:8b", "gemma4:12b"]},
+    # v6.81.0: the BazaarLink AI gateway's zero-cost lane — auto:free runs
+    # at ordinary daily limits for unpaid accounts (api.bazaarlink.ai/v1,
+    # sk-bl-… keys, trial credits at signup, no card). The gateway rotates
+    # its own free models behind the alias, so the id is pinned.
+    "bazaarlink": {"url": "https://api.bazaarlink.ai/v1/chat/completions",
+                   "models": ["auto:free"]},
     # v6.80.0: the overflow member — 2M tokens/day free on vikasit-nova
     # (the family's ONLY free model; flash/coder/fast/max are per-token
     # paid, so the ladder pins Nova alone).
@@ -340,9 +359,11 @@ PROVIDERS = {
     "nvidia": {"url": "https://integrate.api.nvidia.com/v1/chat/completions", "max_tokens": 2048,
                "models": ["nvidia/nemotron-3.5-bolt-e4b", "poolside/laguna-xs-2.1", "nvidia/nemotron-3-ultra-550b-a55b"]},
 }
-# v6.80.0 lineup: gemini → groq → cohere → zai → puter → openrouter →
-# sambanova → vikasit → nvidia (mistral/cerebras retired).
-PROVIDER_ORDER = ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "sambanova", "vikasit", "nvidia"]
+# v6.81.0 lineup: gemini → groq → cohere → zai → puter → openrouter →
+# bigmodel → gonka → modelscope → inpherio → bazaarlink → vikasit →
+# nvidia (sambanova retired — the platform now requires a card + prepaid
+# credits; the v6.10 money rule).
+PROVIDER_ORDER = ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "bigmodel", "gonka", "modelscope", "inpherio", "bazaarlink", "vikasit", "nvidia"]
 PROVIDER_COOLDOWN_AFTER = 2
 PROVIDER_COOLDOWN_MS = 90 * 1000
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
