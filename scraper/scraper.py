@@ -153,8 +153,10 @@ REVIEW_BATCH = 15          # candidates per review call (id, url host, text)
 # The provider ids the edge's normalizeReview accepts in `by` (a verdict
 # stamped with anything else is no review at all there). Must equal the
 # edge's REVIEW_PROVIDERS — pinned by the pool battery against the source.
+# v6.80.0: mistral/cerebras out (free tiers died Nov/Dec 2026), cohere/
+# sambanova/vikasit in — same ids as the edge's v6.80.0 REVIEW_PROVIDERS.
 REVIEW_PROVIDERS = frozenset(
-    ["gemini", "groq", "mistral", "zai", "puter", "openrouter", "cerebras", "nvidia"])
+    ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "sambanova", "vikasit", "nvidia"])
 DRY_RUN = bool(os.environ.get("SCRAPER_DRY_RUN"))   # fetch + review, no ship
 # English test (the edge's looksEnglish): the share of tokens drawn from
 # the commonest English function words must reach this floor. Calibrated on
@@ -313,11 +315,12 @@ PROVIDERS = {
         "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite", "gemini-2.5-flash"]},
     "groq": {"url": "https://api.groq.com/openai/v1/chat/completions", "json_mode": True, "models": ["openai/gpt-oss-120b"]},
-    "mistral": {"url": "https://api.mistral.ai/v1/chat/completions", "json_mode": True,
-                # v6.64.15 (external audit): open-mistral-7b is retired by
-                # the provider — every first-try call burned a 404 rotation.
-                # ministral-8b-latest is the current small model.
-                "models": ["ministral-8b-latest"]},
+    # v6.80.0: the Mistral slot moves to Cohere's OpenAI Compatibility API
+    # (command-r7b-12-2024 fast → command-a-03-2025 quality anchor). Mistral's
+    # free Experiment API was dropped November 2026 (paid, card on file).
+    # No json_mode: the compatibility API does not guarantee it on trial keys.
+    "cohere": {"url": "https://api.cohere.ai/compatibility/v1/chat/completions",
+               "models": ["command-r7b-12-2024", "command-a-03-2025"]},
     "zai": {"url": "https://api.z.ai/api/paas/v4/chat/completions", "models": ["glm-3.5-flash", "glm-5.3-flash"]},
     "puter": {"url": "https://api.puter.com/puterai/openai/v1/chat/completions", "models": ["gpt-5.4-nano", "gemini-3.5-flash-lite", "grok-4.7"]},
     "openrouter": {"url": "https://openrouter.ai/api/v1/chat/completions",
@@ -325,11 +328,21 @@ PROVIDERS = {
                    # window closed 2026-10-22 — the :free id now 404s. The
                    # base id is the same model at list price.
                    "models": ["minimax/minimax-m3.1-flash", "google/gemma-4-31b-it:free"]},
-    "cerebras": {"url": "https://api.cerebras.ai/v1/chat/completions", "models": ["gpt-oss-120b", "qwen-3.8-27b"]},
+    # v6.80.0: the Cerebras slot moves to SambaNova (free tier applies when
+    # NO payment method is linked — re-verified 2026-12-14). All four chain
+    # members are Preview models; a 404 walks the ladder.
+    "sambanova": {"url": "https://api.sambanova.ai/v1/chat/completions",
+                  "models": ["gpt-oss-120b", "MiniMax-M3.1-Flash", "gemma-4-31B-it", "GLM-5.3"]},
+    # v6.80.0: the overflow member — 2M tokens/day free on vikasit-nova
+    # (the family's ONLY free model; flash/coder/fast/max are per-token
+    # paid, so the ladder pins Nova alone).
+    "vikasit": {"url": "https://api.vikasit.ai/v1/chat/completions", "models": ["vikasit-nova"]},
     "nvidia": {"url": "https://integrate.api.nvidia.com/v1/chat/completions", "max_tokens": 2048,
                "models": ["nvidia/nemotron-3.5-bolt-e4b", "poolside/laguna-xs-2.1", "nvidia/nemotron-3-ultra-550b-a55b"]},
 }
-PROVIDER_ORDER = ["gemini", "groq", "mistral", "zai", "puter", "openrouter", "cerebras", "nvidia"]
+# v6.80.0 lineup: gemini → groq → cohere → zai → puter → openrouter →
+# sambanova → vikasit → nvidia (mistral/cerebras retired).
+PROVIDER_ORDER = ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "sambanova", "vikasit", "nvidia"]
 PROVIDER_COOLDOWN_AFTER = 2
 PROVIDER_COOLDOWN_MS = 90 * 1000
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
