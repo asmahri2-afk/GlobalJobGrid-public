@@ -99,6 +99,19 @@ ENRICH_LIMIT = int(os.environ.get("ENRICH_LIMIT") or 60)   # max AI extraction c
 # has headroom, and 100 rows were being dropped with the tail lanes never
 # seeing AI budget under the old FIFO queue)
 AI_BUDGET_S = int(os.environ.get("AI_BUDGET_S") or 300)    # wall clock for the whole AI phase
+# v6.82.1 — the pass AI budget is SPLIT between the two AI lanes. The
+# first live v6.82.0 run (2026-12-15) spent the whole 300 s in the enrich
+# lane (49 of 60 rows, the zai keys throttled) and the review lane then
+# started past the pass deadline: pool.chat answers None without touching
+# a provider, every batch came back empty and all 302 new rows were
+# "unreviewed" — 0 shipped, and nothing in the log said why. The enrich
+# lane now has its own wall (it keeps the rest for the next pass) and the
+# review lane — the lane that decides admissibility — a floor of its own
+# when it starts, so it can never be starved by the lane that polishes
+# fields.
+ENRICH_BUDGET_S = int(os.environ.get("ENRICH_BUDGET_S") or 120)          # the enrich lane's own wall (normal pass)
+MARATHON_ENRICH_BUDGET_S = int(os.environ.get("MARATHON_ENRICH_BUDGET_S") or 600)  # per pass, in a marathon
+REVIEW_MIN_BUDGET_S = int(os.environ.get("REVIEW_MIN_BUDGET_S") or 150)  # the review lane's floor when it starts
 PUBLISHED_WITHIN_DAYS = 60
 MAX_PER_SOURCE = 60     # the edge slices every feed at 60 items
 KEY_COOLDOWN_CAP_S = 300  # Retry-After is honored but never trusted past 5 min
@@ -782,8 +795,7 @@ class ProviderPool:
                 self._retire(pid, "run_cap")
                 continue
             if self.provider_cooldown.get(pid, 0) > now:
-                if self.provider_cooldown.get(pid, 0) > now:
-                    self.stats[pid]["parked"] = True
+                self.stats[pid]["parked"] = True
                 continue
             start = self.pos.get(pid, 0) % len(chain)
             answered = False
@@ -892,7 +904,12 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # URL, no private / reserved / local target, DNS answer checked — redirects
 # are followed BY HAND (each hop re-validated, at most MAX_REDIRECTS) and
 # the body is read under MAX_BODY_BYTES.
-MAX_BODY_BYTES = 4 * 1024 * 1024
+# v6.82.1 — 4 MiB -> 16 MiB: the greenhouse-stripe board (content=true —
+# every posting with its full description) answers ~5 MiB and failed every
+# run with "response exceeds 4194304 bytes". The bound stays a bound: a
+# 16 MiB buffer on the runner is nothing, and a stream past it is still
+# cut off and refused.
+MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_REDIRECTS = 3
 SAFE_PORTS = (80, 443)
 
@@ -1384,10 +1401,13 @@ def structured_job(page_html: str) -> dict | None:
     return None
 
 
-def fetch_structured(url: str, timeout_budget: float) -> dict | None:
+def fetch_structured(url: str, timeout_budget: float, stats: dict | None = None) -> dict | None:
     """Fetch the source page once and read its JobPosting JSON-LD. A fetch
     failure answers None (the row keeps its feed text and fails the word
-    floor honestly if it must)."""
+    floor honestly if it must). v6.82.1 — `stats["no_data"]` counts a page
+    that was READ (HTTP 200) and carries no JobPosting data: it answers
+    None like a refusal does (the row stays transient) but is no fetch
+    failure."""
     if time.time() > timeout_budget:
         return None
     try:
@@ -1395,7 +1415,10 @@ def fetch_structured(url: str, timeout_budget: float) -> dict | None:
         if r.status_code != 200:
             return None
         body = r.text[:MAX_BODY_BYTES]
-        return structured_job(body)
+        found = structured_job(body)
+        if found is None and stats is not None:
+            stats["no_data"] = stats.get("no_data", 0) + 1
+        return found
     except Exception:  # noqa: BLE001 — the page is best-effort enrichment
         return None
 
@@ -2139,11 +2162,14 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
                 print(f"enrich: {before - len(enrich_queue)} row(s) skipped — already stored (known_urls)")
     new_candidates = sum(1 for j in all_jobs if j["url"] not in known_urls) + len(enrich_queue)
     deadline = time.time() + limits.get("ai_budget_s", AI_BUDGET_S)
+    # v6.82.1 — the enrich lane's own wall: never more than its share, so
+    # the review lane keeps AI_BUDGET_S - ENRICH_BUDGET_S of the pass.
+    enrich_deadline = min(deadline, time.time() + limits.get("enrich_budget_s", ENRICH_BUDGET_S))
     enriched = 0
     enrich_errors = 0
     for raw in enrich_queue[:limits.get("enrich_limit", ENRICH_LIMIT)]:
         try:
-            job = enrich_row(raw, pool, deadline)
+            job = enrich_row(raw, pool, enrich_deadline)
         except Exception as exc:  # noqa: BLE001 — one bad row never kills the ship
             enrich_errors += 1
             print(f"    enrich failed ({raw['url'][:60]}): {exc}", file=sys.stderr)
@@ -2156,7 +2182,9 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
     if enrich_queue:
         skipped = max(0, len(enrich_queue) - enriched)
         print(f"enrich: {enriched}/{min(len(enrich_queue), limits.get('enrich_limit', ENRICH_LIMIT))} rows extracted, "
-              f"{skipped} dropped" + (f", {enrich_errors} errors" if enrich_errors else ""))
+              f"{skipped} dropped" + (f", {enrich_errors} errors" if enrich_errors else "")
+              + (f" — the enrich wall ({int(limits.get('enrich_budget_s', ENRICH_BUDGET_S))}s) is spent, "
+                 f"the rest return next pass" if time.time() > enrich_deadline and skipped else ""))
 
     # ── v6.77.0 — THE LISTING STANDARD, scraper side ──────────────────────
     # Stage A: the source-page fetch lane. A row whose own text cannot
@@ -2166,17 +2194,28 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
     # a refusal — see stage C). `_page_read` marks a row whose page was
     # actually fetched AND answered: only such a row's too-short refusal is
     # stable; a fetch failure returns next run.
-    fetched_ok = fetched_fail = fetched_none = 0
+    fetched_ok = fetched_fail = fetched_none = fetched_skip = fetched_nodata = 0
+    page_stats = {"no_data": 0}  # v6.82.1 — a page that was READ and carries no JobPosting data
     thin = [j for j in all_jobs if word_count(j["description"]) < STANDARD_MIN_WORDS
             and j["url"] not in known_urls]
     fetch_budget = time.time() + limits.get("page_fetch_budget_s", PAGE_FETCH_BUDGET_S)
     fetch_cap = limits.get("page_fetch_limit", PAGE_FETCH_LIMIT)
     fetched = 0
     for job in thin[:fetch_cap]:
-        structured = fetch_structured(job["url"], fetch_budget)
+        # v6.82.1 — a row the lane's wall never reached is counted as such
+        # (the first live v6.82.0 run printed "30 fetch failure(s)" for a
+        # mix of slow pages, refusals and rows never attempted).
+        if time.time() > fetch_budget:
+            fetched_skip += 1
+            continue
+        before = page_stats["no_data"]
+        structured = fetch_structured(job["url"], fetch_budget, page_stats)
         fetched += 1
         if structured is None:
-            fetched_fail += 1
+            if page_stats["no_data"] > before:
+                fetched_nodata += 1  # the page was read; it carries no JobPosting data
+            else:
+                fetched_fail += 1
             continue
         job["_page_read"] = True  # the page answered; its text is what it is
         text = structured.get("description") or ""
@@ -2189,9 +2228,10 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
                 job["country_code"] = country_from_location(structured["country"])
         else:
             fetched_none += 1  # the page was read; its own text is too short
-    if fetched:
+    if fetched or fetched_skip:
         print(f"page fetch: {fetched_ok} row(s) gained their posting's full text, "
-              f"{fetched_fail} fetch failure(s), {fetched_none} too short")
+              f"{fetched_fail} fetch failure(s), {fetched_nodata} without JobPosting data, "
+              f"{fetched_none} too short, {fetched_skip} not reached (the lane's wall)")
     capped = {j["url"] for j in thin[fetch_cap:]}  # v6.82.0 — never reached this pass
 
     # Stage B: the AI review. Every genuinely NEW candidate is read by the
@@ -2212,6 +2252,16 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
     review_cap = limits.get("review_limit", REVIEW_LIMIT)
     review_calls = 0
     reviewed_pass = 0
+    # v6.82.1 — the review lane's own floor. When the pass budget is
+    # already spent here (the enrich lane, a slow feed read), the lane
+    # still gets REVIEW_MIN_BUDGET_S of its own and says so; the floor
+    # never shortens a budget that still has more left.
+    review_floor = limits.get("review_min_budget_s", REVIEW_MIN_BUDGET_S)
+    review_starved = time.time() > deadline
+    review_deadline = max(deadline, time.time() + review_floor)
+    if review_pool and review_starved:
+        print(f"review: the pass AI budget was spent before the review lane started — "
+              f"it runs on its own {int(review_floor)}s floor")
     for i in range(0, len(review_pool), REVIEW_BATCH):
         batch = review_pool[i:i + REVIEW_BATCH]
         if review_calls >= review_cap:
@@ -2219,7 +2269,7 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
         for k, j in enumerate(batch):
             j["_id"] = str(i + k)
         try:
-            verdicts = _review_candidates(batch, pool, deadline)
+            verdicts = _review_candidates(batch, pool, review_deadline)
         except Exception as exc:  # noqa: BLE001 — one bad review never kills the ship
             print(f"    review failed ({exc})", file=sys.stderr)
             continue
@@ -2317,7 +2367,9 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
                 "rejected": 0, "refused": len(refused_permanent) + refused_transient,
                 "refused_permanent": refused_permanent, "pending": len(transient) + len(capped),
                 "transient": transient, "capped": capped, "ship_error": 0, "failures": failures,
-                "enrich_errors": enrich_errors}
+                "enrich_errors": enrich_errors, "review_starved": review_starved,
+                "page_fetch": {"ok": fetched_ok, "fail": fetched_fail, "no_data": fetched_nodata,
+                               "too_short": fetched_none, "not_reached": fetched_skip}}
     for i in range(0, len(ship), MAX_BATCH):
         batch = ship[i:i + MAX_BATCH]
         resp = None
@@ -2405,7 +2457,9 @@ def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], reject
             "refused": len(refused_permanent) + refused_transient,
             "refused_permanent": refused_permanent, "pending": len(transient) + len(capped),
             "transient": transient, "capped": capped, "ship_error": ship_error,
-            "failures": failures, "enrich_errors": enrich_errors}
+            "failures": failures, "enrich_errors": enrich_errors, "review_starved": review_starved,
+            "page_fetch": {"ok": fetched_ok, "fail": fetched_fail, "no_data": fetched_nodata,
+                           "too_short": fetched_none, "not_reached": fetched_skip}}
 
 
 def main() -> int:
@@ -2511,6 +2565,9 @@ def main() -> int:
             "page_fetch_limit": MARATHON_PAGE_FETCH_LIMIT if marathon else PAGE_FETCH_LIMIT,
             "page_fetch_budget_s": MARATHON_PAGE_FETCH_BUDGET_S if marathon else PAGE_FETCH_BUDGET_S,
             "ai_budget_s": min(MARATHON_PASS_AI_S, remaining) if marathon else AI_BUDGET_S,
+            # v6.82.1 — the split of the pass budget (see ENRICH_BUDGET_S)
+            "enrich_budget_s": min(MARATHON_ENRICH_BUDGET_S, max(60, remaining)) if marathon else ENRICH_BUDGET_S,
+            "review_min_budget_s": REVIEW_MIN_BUDGET_S,
         }
         # v6.82.0 — the search-discovery feeds (zai websearch, parallel)
         # cost one AI/search call per query per pass; a marathon reads them
