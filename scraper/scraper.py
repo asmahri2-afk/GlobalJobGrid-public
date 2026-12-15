@@ -325,14 +325,40 @@ class _PinnedDNSAdapter(requests.adapters.HTTPAdapter):
         default_port = 443 if u.scheme == "https" else 80
         request.headers.setdefault("Host", host if port == default_port else f"{host}:{port}")
         pool = make_pinned_pool(u.scheme, ip, port, host, kwargs.get("timeout"))
-        resp = pool.urlopen(request.method,
-                            u.path + (f"?{u.query}" if u.query else ""),
-                            body=request.body,
-                            headers=dict(request.headers),
-                            redirect=False, assert_same_host=False,
-                            preload_content=False, decode_content=False,
-                            retries=False,
-                            timeout=kwargs.get("timeout") or HTTP_TIMEOUT)
+        # v6.82.2 — translate urllib3's errors the way requests' own adapter
+        # does. This adapter speaks to the pool directly, so a header-read
+        # timeout (a model that had not started answering within 20 s) used
+        # to escape as a RAW urllib3 ReadTimeoutError: the pool's "timeout
+        # → next model" rule (requests.Timeout) did not match it, the error
+        # climbed out of pool.chat into the lane and printed "review
+        # failed" / "enrich failed" — the walk stopped at the first hanging
+        # provider and the row lost its verdict for the pass.
+        from urllib3.exceptions import (ClosedPoolError, ConnectTimeoutError, MaxRetryError,
+                                        NewConnectionError, ProtocolError, ReadTimeoutError,
+                                        ResponseError, SSLError)
+        try:
+            resp = pool.urlopen(request.method,
+                                u.path + (f"?{u.query}" if u.query else ""),
+                                body=request.body,
+                                headers=dict(request.headers),
+                                redirect=False, assert_same_host=False,
+                                preload_content=False, decode_content=False,
+                                retries=False,
+                                timeout=kwargs.get("timeout") or HTTP_TIMEOUT)
+        except (ProtocolError, OSError) as err:
+            raise requests.exceptions.ConnectionError(err, request=request)
+        except MaxRetryError as err:
+            if isinstance(err.reason, ConnectTimeoutError) and not isinstance(err.reason, NewConnectionError):
+                raise requests.exceptions.ConnectTimeout(err, request=request)
+            if isinstance(err.reason, ResponseError):
+                raise requests.exceptions.RetryError(err, request=request)
+            raise requests.exceptions.ConnectionError(err, request=request)
+        except ClosedPoolError as err:
+            raise requests.exceptions.ConnectionError(err, request=request)
+        except SSLError as err:
+            raise requests.exceptions.SSLError(err, request=request)
+        except ReadTimeoutError as err:
+            raise requests.exceptions.ReadTimeout(err, request=request)
         return self.build_response(request, resp)
 
 
