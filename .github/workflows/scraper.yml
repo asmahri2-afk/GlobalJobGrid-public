@@ -44,6 +44,20 @@
 # self-heal); this step is the headroom + the visibility. SECRETS it
 # needs (besides the ones below): SUPABASE_URL, SUPABASE_SERVICE_KEY,
 # D1_ACCOUNT_ID, D1_DATABASE_ID, CF_D1_TOKEN (D1 Write permission).
+#
+# THE RUN-REQUEST CHANNEL (v6.82.0): the site's AI Center can ask this lane
+# for a run. Its request rides the config channel the scraper already reads
+# (GET /api/ingest?config=1 → `command`: {id, mode}) — no new secret. A
+# scheduled run that finds a queued request runs under its id and reports
+# its progress once per pass (POST /api/ingest {"scraper_report": …}); the
+# AI Center shows that card live. mode=backfill is THE MARATHON: the
+# per-pass AI caps are lifted and the run loops pass after pass until a
+# pass finds nothing new, every configured provider is spent (a provider
+# parked three times over the run, or a monthly-quota provider at its per-run
+# share) or the 5-hour wall arrives; a Stop in the AI Center ends the run
+# at the next pass boundary. A manual dispatch picks the mode with the
+# `mode` input. The job timeout is 345 minutes for the marathon (GitHub's
+# hard job limit is 6 hours; the scraper stops itself at 5).
 
 name: Scraper
 
@@ -64,7 +78,16 @@ on:
     # signature. A manual workflow_dispatch re-arms it too — the branch
     # guard on the status push (below) makes branch runs safe now.
     - cron: "19,49 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:  # v6.82.0 — the mode input feeds SCRAPER_MODE on the scrape step
+    inputs:
+      mode:
+        description: "normal = one pass at the small AI budgets; backfill = the marathon (passes until nothing new is left or every provider is spent)"
+        type: choice
+        default: normal
+        required: false
+        options:
+          - normal
+          - backfill
 
 concurrency:
   # The overlap guard: a still-running predecessor is never cancelled
@@ -87,7 +110,10 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # v6.82.0 — 345 minutes: a backfill marathon stops itself at 5 hours
+    # (MARATHON_MAX_S) and the sync lanes still need their minutes after it.
+    # GitHub's hard limit for one job is 6 hours.
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (v6.37.2 — node24; retires the Node-20 deprecation warning)
         with:
@@ -114,6 +140,10 @@ jobs:
         # such as "1"): the run fetches, reviews and measures but ships
         # nothing; its log states the pass rate per rule. REVIEW_LIMIT caps
         # the review calls (default 45). Leave both unset for normal runs.
+        # v6.82.0 — SCRAPER_MODE comes from the dispatch input (normal |
+        # backfill); a scheduled run leaves it empty, which is the normal
+        # single pass. A run request from the site's AI Center overrides
+        # neither: it rides the config channel (see the header).
         env:
           SITE_URL: ${{ vars.SITE_URL }}
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
@@ -125,6 +155,7 @@ jobs:
           REVIEW_LIMIT: ${{ vars.REVIEW_LIMIT }}
           SCRAPER_DRY_RUN: ${{ vars.SCRAPER_DRY_RUN }}
           SCRAPER_SEED: ${{ vars.SCRAPER_SEED }}
+          SCRAPER_MODE: ${{ inputs.mode || 'normal' }}
         run: python scraper/scraper.py
 
       - name: Sync lane (Supabase → D1 mirror + maintenance)

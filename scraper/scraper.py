@@ -1,5 +1,5 @@
 # ©️ Asmahri Abderrahman 2026. All rights reserved.
-"""Global Job Grid — structured job feeds scraper (v6.64.15).
+"""Structured job feeds scraper (v6.64.15).
 
 Runs on GitHub Actions (public-repo unlimited minutes). CONFIG-DRIVEN
 since v6.34.0: the source list AND the AI key pool come from the site —
@@ -68,12 +68,17 @@ import re
 import sys
 from email.utils import parsedate_to_datetime
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 import requests
 
-SITE_URL = (os.environ.get("SITE_URL") or "https://www.globaljobgrid.com").rstrip("/")
+SITE_URL = (os.environ.get("SITE_URL") or "").rstrip("/")
+# PUBLIC COPY: no default URL — SITE_URL comes from the repo variable.
+if not SITE_URL:
+    print("FATAL: SITE_URL is not set (repo variable or env)", file=sys.stderr)
+    sys.exit(1)
 INGEST_SECRET = os.environ.get("INGEST_SECRET") or ""
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID") or ""
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN") or ""
@@ -154,6 +159,34 @@ REVIEW_BATCH = 15          # candidates per review call (id, url host, text)
 # edge's v6.81.0 REVIEW_PROVIDERS.
 REVIEW_PROVIDERS = frozenset(
     ["gemini", "groq", "cohere", "zai", "puter", "openrouter", "bigmodel", "gonka", "modelscope", "inpherio", "bazaarlink", "vikasit", "nvidia"])
+# ── v6.82.0 — THE MARATHON (backfill) KNOBS ────────────────────────────────
+# A normal run is one pass at the small budgets above (≤60 enrich + ≤45
+# review calls, a 5-minute AI wall). A backfill run requested from the AI
+# Center (or SCRAPER_MODE=backfill on a manual dispatch) lifts the per-pass
+# caps and loops pass after pass until a pass finds nothing new, every
+# configured provider is spent, or the run wall arrives. GitHub kills a job
+# at 6h; the workflow's timeout is 345 min and the scraper stops itself at
+# MARATHON_MAX_S so the sync lanes and the final report still fit.
+MARATHON_MAX_S = int(os.environ.get("MARATHON_MAX_S") or 5 * 3600)
+MARATHON_MAX_PASSES = int(os.environ.get("MARATHON_MAX_PASSES") or 60)
+MARATHON_PASS_GAP_S = int(os.environ.get("MARATHON_PASS_GAP_S") or 45)
+MARATHON_PASS_AI_S = int(os.environ.get("MARATHON_PASS_AI_S") or 1500)   # AI wall per pass
+MARATHON_ENRICH_LIMIT = int(os.environ.get("MARATHON_ENRICH_LIMIT") or 100000)
+MARATHON_REVIEW_LIMIT = int(os.environ.get("MARATHON_REVIEW_LIMIT") or 100000)
+MARATHON_PAGE_FETCH_LIMIT = int(os.environ.get("MARATHON_PAGE_FETCH_LIMIT") or 150)
+MARATHON_PAGE_FETCH_BUDGET_S = 180   # page-fetch wall per pass
+DISCOVERY_EVERY_N_PASSES = 10        # search-discovery feeds run on pass 1, then every Nth pass
+# "All AI resources run out" needs a definition. A provider is SPENT for
+# the run after it has been parked EXHAUST_AFTER_PARKS times over the run (each
+# park = 2 failed walks + a 90s cooldown): a daily quota or every key is
+# gone. A url that failed transiently STUCK_AFTER_STREAK passes in a row
+# (a page that never answers) is skipped for the rest of the run.
+EXHAUST_AFTER_PARKS = 3
+STUCK_AFTER_STREAK = 3
+# Monthly-quota providers keep a per-run share so a marathon on day one
+# cannot empty the quota the site's other AI features need all month:
+# Cohere (1,000 calls/month) and Gonka (1M tokens/month).
+RUN_CALL_CAPS = {"cohere": 250, "gonka": 120}
 DRY_RUN = bool(os.environ.get("SCRAPER_DRY_RUN"))   # fetch + review, no ship
 # English test (the edge's looksEnglish): the share of tokens drawn from
 # the commonest English function words must reach this floor. Calibrated on
@@ -192,7 +225,7 @@ CATEGORY_KEYWORDS = {
     "Finance": ["finance", "accountant", "accounting", "bookkeep", "financial analyst", "payroll"],
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; GlobalJobGrid/6.34; +https://www.globaljobgrid.com)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; job-feed-bot/6.34)"}
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
@@ -582,6 +615,14 @@ class ProviderPool:
         self.provider_cooldown: dict[str, float] = {}
         self.fails: dict[str, int] = {}
         self.retired_models: set[tuple] = set()  # (pid, model) retired this run
+        # v6.82.0 — the marathon ledger. `marathon` arms exhaustion: a
+        # provider parked EXHAUST_AFTER_PARKS times over the run is spent for
+        # the rest of the run; a monthly-quota provider stops at its
+        # RUN_CALL_CAPS share (both modes).
+        self.marathon = False
+        self.parks: dict[str, int] = {}
+        self.retired: set[str] = set()
+        self.retire_reason: dict[str, str] = {}
         self.stats = {p: {"calls": 0, "ok": 0, "rate_limited": 0, "key_errors": 0,
                           "parked": False, "slots": {}} for p in PROVIDER_ORDER}
         # v6.35.0 — audit H9: "parallel" is a pseudo-provider (the web-search
@@ -703,6 +744,27 @@ class ProviderPool:
                 return None  # empty response — next provider
         return None
 
+    # -- v6.82.0: the run's retirement ledger -------------------------------
+    def _retire(self, pid: str, why: str) -> None:
+        """Take a provider out of the walk for the rest of the run."""
+        self.retired.add(pid)
+        self.retire_reason[pid] = why
+
+    def exhausted_all(self) -> bool:
+        """True when no configured provider is left in the walk."""
+        return not any(self.chains.get(p) and p not in self.retired for p in PROVIDER_ORDER)
+
+    def ai_summary(self) -> dict:
+        """The run report's per-provider spend (providers that were called)."""
+        out = {}
+        for p in PROVIDER_ORDER:
+            s = self.stats[p]
+            if not s["calls"]:
+                continue
+            out[p] = {"calls": s["calls"], "ok": s["ok"], "rate_limited": s["rate_limited"],
+                      "exhausted": p in self.retired}
+        return out
+
     # -- the walk: providers → keys (sticky start) → models ----------------
     def chat(self, system: str, user: str, want_json: bool = False,
              deadline: float | None = None) -> str | None:
@@ -713,7 +775,13 @@ class ProviderPool:
         now = time.time()
         for pid in PROVIDER_ORDER:
             chain = self.chains.get(pid)
-            if not chain or self.provider_cooldown.get(pid, 0) > now:
+            if not chain or pid in self.retired:
+                continue
+            cap = RUN_CALL_CAPS.get(pid)
+            if cap is not None and self.stats[pid]["calls"] >= cap:
+                self._retire(pid, "run_cap")
+                continue
+            if self.provider_cooldown.get(pid, 0) > now:
                 if self.provider_cooldown.get(pid, 0) > now:
                     self.stats[pid]["parked"] = True
                 continue
@@ -739,6 +807,12 @@ class ProviderPool:
                     # millisecond constant parked a provider for 25 hours.
                     self.provider_cooldown[pid] = time.time() + PROVIDER_COOLDOWN_MS / 1000.0
                     self.stats[pid]["parked"] = True
+                    # v6.82.0 — a marathon counts the parks: a provider that
+                    # keeps landing here has nothing left for this run.
+                    if self.marathon:
+                        self.parks[pid] = self.parks.get(pid, 0) + 1
+                        if self.parks[pid] >= EXHAUST_AFTER_PARKS:
+                            self._retire(pid, "exhausted")
         return None
 
     def report(self) -> dict:
@@ -1921,6 +1995,43 @@ def post_pool_report(report: dict, rejected: list[str] | None = None) -> None:
         print(f"pool report failed (non-fatal): {exc}", file=sys.stderr)
 
 
+def fetch_command() -> dict | None:
+    """v6.82.0 — GET {SITE_URL}/api/ingest?command=1: the light poll a
+    marathon run uses between passes (the run request or a stop flag,
+    without the known-url set). None on any failure — a poll that cannot
+    reach the site never stops a run."""
+    try:
+        resp = SESSION.get(f"{SITE_URL}/api/ingest", params={"command": "1"},
+                           headers={"Authorization": f"Bearer {INGEST_SECRET}"}, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            cmd = data.get("command") if isinstance(data, dict) else None
+            return cmd if isinstance(cmd, dict) else None
+    except Exception as exc:  # noqa: BLE001 — the type name only: no URL in the log
+        print(f"command poll failed (non-fatal): {type(exc).__name__}", file=sys.stderr)
+    return None
+
+
+def post_run_report(report: dict) -> dict | None:
+    """v6.82.0 — POST {SITE_URL}/api/ingest {"scraper_report": …}: the run's
+    progress card (the AI Center renders it live — a marathon reports once
+    per pass). The answer carries the current command, so a stop flag is
+    seen without an extra poll. Best-effort: a report that cannot reach the
+    site never fails the run. Returns the answer body or None."""
+    try:
+        resp = SESSION.post(f"{SITE_URL}/api/ingest",
+                            headers={"Authorization": f"Bearer {INGEST_SECRET}"},
+                            json={"scraper_report": report}, timeout=30)
+        print(f"run report: HTTP {resp.status_code} (pass {report.get('pass')}, {report.get('state')})")
+        if resp.status_code == 200:
+            body = resp.json()
+            if isinstance(body, dict):
+                return body
+    except Exception as exc:  # noqa: BLE001 — the type name only: no URL in the log
+        print(f"run report failed (non-fatal): {type(exc).__name__}", file=sys.stderr)
+    return None
+
+
 def fair_share_deal(queue: list[dict]) -> list[dict]:
     """TRUE round-robin interleave of the enrich queue per source lane:
     row 0 of every lane, then row 1 of every lane, … (zip_longest) — NOT
@@ -1938,29 +2049,19 @@ def fair_share_deal(queue: list[dict]) -> list[dict]:
     return dealt
 
 
-def main() -> int:
-    if not INGEST_SECRET:
-        print("FATAL: INGEST_SECRET is not set (GitHub repo secret)", file=sys.stderr)
-        return 1
-    cfg = fetch_config()
-    feeds = load_feeds(cfg)
-    # v6.35.1 — the config channel ships the site's recent stored urls so
-    # AI is spent only on genuinely new rows (see the enrich/review gates).
-    known_urls: set[str] = set((cfg or {}).get("known_urls") or [])
-    # v6.77.0 — the REJECTION MEMORY: urls the site (or a previous run)
-    # refused, as 16-hex sha256 prefixes. A candidate whose hash matches is
-    # skipped BEFORE a page fetch or a review is spent on it.
-    rejected_hashes: set[str] = set((cfg or {}).get("rejected_urls") or [])
-    pool = ProviderPool((cfg or {}).get("pool"))
-    if cfg and cfg.get("pool"):
-        print("pool: " + ", ".join(f"{p}×{len(ks)}" for p, ks in sorted(cfg["pool"].items())))
-    else:
-        print("pool: no provider keys configured — AI lanes idle (structured feeds unaffected)")
-    if rejected_hashes:
-        print(f"rejection memory: {len(rejected_hashes)} refused url hash(es) from the site")
-    if DRY_RUN:
-        print("DRY RUN: fetch + review + measure only — nothing ships")
-
+def run_pass(feeds: list[dict], pool: ProviderPool, known_urls: set[str], rejected_hashes: set[str],
+             skip: set[str], limits: dict) -> dict:
+    """v6.82.0 — ONE full pipeline pass: feeds → enrich → source-page fetch →
+    AI review → the listing standard → ship. Returns the pass tallies, grows
+    `known_urls` by every url the site took (a later pass never re-reviews
+    them) and `rejected_hashes` by every stable refusal. Rows that failed
+    TRANSIENTLY (no AI answer, a page-fetch failure) come back in
+    `transient`; rows the page-fetch cap never reached come back in
+    `capped` — the marathon retries both next pass and gives up on a url
+    after STUCK_AFTER_STREAK failed attempts. `limits` carries the per-pass
+    knobs (enrich_limit, review_limit, page_fetch_limit,
+    page_fetch_budget_s, ai_budget_s); a normal run passes the module
+    defaults and is byte-for-byte the pre-v6.82.0 single pass."""
     def url_hash(url: str) -> str:
         import hashlib
         return hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
@@ -1969,7 +2070,7 @@ def main() -> int:
     all_jobs: list[dict] = []
     enrich_queue: list[dict] = []
     failures: list[str] = []
-    hop_dropped = mem_skipped = 0
+    hop_dropped = mem_skipped = stuck_skipped = 0
 
     for feed in feeds:
         sid = feed.get("id") or feed.get("type")
@@ -1984,6 +2085,10 @@ def main() -> int:
                     continue
                 if url_hash(raw["url"]) in rejected_hashes:
                     mem_skipped += 1
+                    seen_urls.add(raw["url"])
+                    continue
+                if raw["url"] in skip:
+                    stuck_skipped += 1  # v6.82.0 — failed transiently on too many passes
                     seen_urls.add(raw["url"])
                     continue
                 if raw["company"]:
@@ -2021,6 +2126,7 @@ def main() -> int:
     # parallel-websearch) NEVER get AI budget. The queue is now dealt
     # round-robin per source: every lane advances together, and the biggest
     # source only takes its leftover share at the end.
+    transient: set[str] = set()
     if enrich_queue:
         enrich_queue[:] = fair_share_deal(enrich_queue)
         # v6.35.1 — external-audit "dedup after AI" finding: already-stored
@@ -2031,10 +2137,11 @@ def main() -> int:
             enrich_queue[:] = [r for r in enrich_queue if r["url"] not in known_urls]
             if before != len(enrich_queue):
                 print(f"enrich: {before - len(enrich_queue)} row(s) skipped — already stored (known_urls)")
-    deadline = time.time() + AI_BUDGET_S
+    new_candidates = sum(1 for j in all_jobs if j["url"] not in known_urls) + len(enrich_queue)
+    deadline = time.time() + limits.get("ai_budget_s", AI_BUDGET_S)
     enriched = 0
     enrich_errors = 0
-    for raw in enrich_queue[:ENRICH_LIMIT]:
+    for raw in enrich_queue[:limits.get("enrich_limit", ENRICH_LIMIT)]:
         try:
             job = enrich_row(raw, pool, deadline)
         except Exception as exc:  # noqa: BLE001 — one bad row never kills the ship
@@ -2044,9 +2151,11 @@ def main() -> int:
         if job:
             all_jobs.append(job)
             enriched += 1
+        else:
+            transient.add(raw["url"])  # v6.82.0 — no AI answer this pass; it returns next pass
     if enrich_queue:
         skipped = max(0, len(enrich_queue) - enriched)
-        print(f"enrich: {enriched}/{min(len(enrich_queue), ENRICH_LIMIT)} rows extracted, "
+        print(f"enrich: {enriched}/{min(len(enrich_queue), limits.get('enrich_limit', ENRICH_LIMIT))} rows extracted, "
               f"{skipped} dropped" + (f", {enrich_errors} errors" if enrich_errors else ""))
 
     # ── v6.77.0 — THE LISTING STANDARD, scraper side ──────────────────────
@@ -2060,9 +2169,10 @@ def main() -> int:
     fetched_ok = fetched_fail = fetched_none = 0
     thin = [j for j in all_jobs if word_count(j["description"]) < STANDARD_MIN_WORDS
             and j["url"] not in known_urls]
-    fetch_budget = time.time() + PAGE_FETCH_BUDGET_S
+    fetch_budget = time.time() + limits.get("page_fetch_budget_s", PAGE_FETCH_BUDGET_S)
+    fetch_cap = limits.get("page_fetch_limit", PAGE_FETCH_LIMIT)
     fetched = 0
-    for job in thin[:PAGE_FETCH_LIMIT]:
+    for job in thin[:fetch_cap]:
         structured = fetch_structured(job["url"], fetch_budget)
         fetched += 1
         if structured is None:
@@ -2082,6 +2192,7 @@ def main() -> int:
     if fetched:
         print(f"page fetch: {fetched_ok} row(s) gained their posting's full text, "
               f"{fetched_fail} fetch failure(s), {fetched_none} too short")
+    capped = {j["url"] for j in thin[fetch_cap:]}  # v6.82.0 — never reached this pass
 
     # Stage B: the AI review. Every genuinely NEW candidate is read by the
     # pool in batches; an 'ok' verdict lifts the word floor from 200 to 120
@@ -2095,10 +2206,15 @@ def main() -> int:
     # 'ok's (~3 calls' worth) and left 235 of 280 candidates unreviewed —
     # rows that then shipped only through the employer_controlled parity
     # hole and were refused by the edge as not_reviewed.
+    # v6.82.0 — the cap is per pass: the module default for a normal run,
+    # effectively unlimited for a backfill marathon (the pass AI budget
+    # and the run wall are the marathon's bounds).
+    review_cap = limits.get("review_limit", REVIEW_LIMIT)
     review_calls = 0
+    reviewed_pass = 0
     for i in range(0, len(review_pool), REVIEW_BATCH):
         batch = review_pool[i:i + REVIEW_BATCH]
-        if review_calls >= REVIEW_LIMIT:
+        if review_calls >= review_cap:
             break
         for k, j in enumerate(batch):
             j["_id"] = str(i + k)
@@ -2116,6 +2232,7 @@ def main() -> int:
             # `by` names the provider that actually read the batch — the
             # edge's normalizeReview refuses any other author.
             j["review"] = {"v": 1, "verdict": v["verdict"], "kind": v["kind"], "by": v["by"]}
+            reviewed_pass += 1
             if v["verdict"] == "ok":
                 pool.review["ok"] += 1
             else:
@@ -2174,6 +2291,8 @@ def main() -> int:
                 refused_permanent.append(j["url"])
             else:
                 refused_transient += 1
+                if j["url"] not in capped:
+                    transient.add(j["url"])  # v6.82.0 — attempted and unresolved this pass
             continue
         ship.append(j)
 
@@ -2187,45 +2306,18 @@ def main() -> int:
           + (f"({', '.join(f'{k}×{v}' for k, v in sorted(by_reason.items()))})" if by_reason else "")
           + f", {hop_dropped} redirect-hop link(s) dropped"
           + (f", {mem_skipped} rejection-memory skip(s)" if mem_skipped else "")
+          + (f", {stuck_skipped} stuck-row skip(s)" if stuck_skipped else "")
           + (f", {known_shipped} already stored (not shipped)" if known_shipped else "")
           + f", {len(failures)} failed sources")
 
-    # v6.77.0 — DRY RUN: everything above ran (feeds, page fetches, review,
-    # measurement); nothing ships and no pool report posts. The run exits 0
-    # with the measurement printed above.
-    if DRY_RUN:
-        print("DRY RUN complete — nothing shipped")
-        return 0
-
-    if not ship:
-        # v6.35.0 — audit M28: post the pool report BEFORE the zero-jobs
-        # return — when every enrich row fails (all keys dead, the exact
-        # scenario the AI-status panel exists to surface) the per-slot
-        # verdicts used to never ship.
-        report = pool.report()
-        report["polish"]["dead_models"] = sorted(_dead_models)[:8]
-        post_pool_report(report, refused_permanent)
-        # v6.64.15 (external-audit finding 6): enrichment failures were
-        # logged and counted but never entered the exit verdict — a run
-        # whose every discovered job died in the AI lane (with no
-        # source-level exception) answered exit 0 / a green check while
-        # shipping ZERO jobs. Known-url skips stay green (the site already
-        # has those rows); enrichment ERRORS now fail loud with exit 6 —
-        # the lane is idempotent, the next scheduled run re-scans the same
-        # feeds, and a red check here surfaces real loss, not noise.
-        # v6.77.0: an all-refused run is a CLEAN run — the gate did its job
-        # and the next scheduled run re-scans the feeds. Failures and
-        # enrich errors keep their loud codes.
-        if failures:
-            return 2
-        if enrich_errors:
-            print(f"zero jobs shipped; {enrich_errors} enrichment error(s) — failing the run", file=sys.stderr)
-            return 6
-        if refused_permanent or refused_transient or hop_dropped:
-            print("zero admissible jobs — every candidate was refused by the listing standard (clean)")
-        return 0
-
     stored = duplicates = rejected = 0
+    ship_error = 0
+    if DRY_RUN or not ship:
+        return {"new_candidates": new_candidates, "reviewed": reviewed_pass, "shipped": 0, "duplicates": 0,
+                "rejected": 0, "refused": len(refused_permanent) + refused_transient,
+                "refused_permanent": refused_permanent, "pending": len(transient) + len(capped),
+                "transient": transient, "capped": capped, "ship_error": 0, "failures": failures,
+                "enrich_errors": enrich_errors}
     for i in range(0, len(ship), MAX_BATCH):
         batch = ship[i:i + MAX_BATCH]
         resp = None
@@ -2257,9 +2349,12 @@ def main() -> int:
                 if attempt < 2:
                     time.sleep(3.5 * (attempt + 1))
                     continue
-                return 3
+                ship_error = 3
+        if ship_error:
+            break
         if resp is None:
-            return 3
+            ship_error = 3
+            break
         if resp.status_code == 200 and out.get("success"):
             # v6.35.4 — cross-repo contract fix (the site's newCount rule,
             # cron.js handleIngest): in supabase mode `inserted` is the
@@ -2272,21 +2367,24 @@ def main() -> int:
             stored += n
             duplicates += out.get("duplicates") or 0
             rejected += out.get("rejected") or 0
+            # v6.82.0 — the site took (or already held) these rows: a later
+            # pass of the same run must not review them again.
+            known_urls.update(j["url"] for j in batch)
             print(f"batch {i // MAX_BATCH + 1}/{(len(ship) + MAX_BATCH - 1) // MAX_BATCH}: "
                   f"+{n} stored, {out.get('duplicates') or 0} dup, {out.get('rejected') or 0} rejected"
                   + (f" [{out.get('error')}]" if out.get("error") else ""))
         else:
             print(f"batch {i // MAX_BATCH + 1}: HTTP {resp.status_code} {out.get('error')}", file=sys.stderr)
             if resp.status_code == 403:
-                return 4  # secret mismatch — fail loud, never silently
-            if resp.status_code == 200:
+                ship_error = 4  # secret mismatch — fail loud, never silently
+            elif resp.status_code == 200:
                 # v6.35.1 — external-audit finding: a 200 whose body says
                 # success:false used to fall through (200 was in the
                 # tolerated set) — a rejected batch, silently skipped.
                 # The edge answers 200 only on success shapes today, but
                 # fail-loud beats a silent drop if that ever changes.
-                return 3
-            if resp.status_code == 429:
+                ship_error = 3
+            elif resp.status_code == 429:
                 # v6.37.3 — external-audit finding (verified): a final 429
                 # after the 3-attempt backoff sat in the tolerated set —
                 # the batch (up to 50 jobs) was silently dropped while the
@@ -2295,10 +2393,206 @@ def main() -> int:
                 # feeds; a red run here surfaces real loss, not noise.
                 print(f"batch {i // MAX_BATCH + 1}: 429 after 3 attempts — batch dropped; "
                       "failing the run (the next run re-scans the same feeds)", file=sys.stderr)
-                return 5
-            if resp.status_code != 409:
-                return 3
+                ship_error = 5
+            elif resp.status_code != 409:
+                ship_error = 3
+        if ship_error:
+            break
         time.sleep(3.2)  # v6.35.0 — ≥ the edge's 20/min ingest limiter (2s admitted 30/min and tail batches 429'd)
+
+    return {"new_candidates": new_candidates, "reviewed": reviewed_pass, "shipped": stored,
+            "duplicates": duplicates, "rejected": rejected,
+            "refused": len(refused_permanent) + refused_transient,
+            "refused_permanent": refused_permanent, "pending": len(transient) + len(capped),
+            "transient": transient, "capped": capped, "ship_error": ship_error,
+            "failures": failures, "enrich_errors": enrich_errors}
+
+
+def main() -> int:
+    if not INGEST_SECRET:
+        print("FATAL: INGEST_SECRET is not set (GitHub repo secret)", file=sys.stderr)
+        return 1
+    cfg = fetch_config()
+    feeds = load_feeds(cfg)
+    # v6.35.1 — the config channel ships the site's recent stored urls so
+    # AI is spent only on genuinely new rows (see the enrich/review gates).
+    known_urls: set[str] = set((cfg or {}).get("known_urls") or [])
+    # v6.77.0 — the REJECTION MEMORY: urls the site (or a previous run)
+    # refused, as 16-hex sha256 prefixes. A candidate whose hash matches is
+    # skipped BEFORE a page fetch or a review is spent on it.
+    rejected_hashes: set[str] = set((cfg or {}).get("rejected_urls") or [])
+    pool = ProviderPool((cfg or {}).get("pool"))
+    if cfg and cfg.get("pool"):
+        print("pool: " + ", ".join(f"{p}×{len(ks)}" for p, ks in sorted(cfg["pool"].items())))
+    else:
+        print("pool: no provider keys configured — AI lanes idle (structured feeds unaffected)")
+    if rejected_hashes:
+        print(f"rejection memory: {len(rejected_hashes)} refused url hash(es) from the site")
+    if DRY_RUN:
+        print("DRY RUN: fetch + review + measure only — nothing ships")
+
+    # v6.82.0 — THE RUN COMMAND. The AI Center's request rides the config
+    # channel as `command` ({id, mode}); a run reports under its id, which
+    # is how the site matches the run to the request. SCRAPER_MODE=backfill
+    # (a workflow_dispatch input) starts the marathon without a request.
+    command = (cfg or {}).get("command")
+    if not isinstance(command, dict):
+        command = None
+    if command and command.get("stop"):
+        command = None  # a stop for a run that never started: nothing to do
+    marathon = bool(command and command.get("mode") == "backfill") \
+        or os.environ.get("SCRAPER_MODE") == "backfill"
+    run_id = str(command.get("id") or "") if command else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", run_id):
+        run_id = "adhoc-" + uuid.uuid4().hex[:12]
+    pool.marathon = marathon
+
+    def url_hash(url: str) -> str:
+        import hashlib
+        return hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
+
+    started = time.time()
+    totals = {"shipped": 0, "duplicates": 0, "rejected": 0, "refused": 0, "reviewed": 0, "new_candidates": 0}
+    passes = 0
+    reason: str | None = None
+    error: str | None = None
+    pending_now = 0
+    ship_error = 0
+    streak: dict[str, int] = {}
+    skip: set[str] = set()
+    discovery_due = True  # pass 1 always reads the search-discovery feeds
+    refused_all: list[str] = []
+    failures_all: list[str] = []
+    enrich_errors_all = 0
+
+    def run_report(state: str, pass_no: int) -> dict | None:
+        """One progress card: cumulative totals, the per-provider spend and
+        the retired providers. Returns the site's answer (it carries the
+        current command, so a per-pass report doubles as a stop poll).
+        Skipped entirely in a dry run."""
+        if DRY_RUN:
+            return None
+        return post_run_report({
+            "id": run_id, "mode": "backfill" if marathon else "normal", "state": state,
+            "pass": pass_no, "shipped": totals["shipped"], "duplicates": totals["duplicates"],
+            "rejected": totals["rejected"], "refused": totals["refused"], "pending": pending_now,
+            "reviewed": totals["reviewed"], "unreviewed": pool.review["unreviewed"],
+            "new_candidates": totals["new_candidates"], "ai": pool.ai_summary(),
+            "exhausted": sorted(pool.retired), "reason": reason, "error": error,
+            "elapsed_s": int(time.time() - started),
+        })
+
+    if command or marathon:
+        print(f"mode: {'BACKFILL MARATHON' if marathon else 'normal'} (run {run_id}"
+              + (", requested by the AI Center)" if command else ")"))
+        run_report("running", 0)
+
+    while True:
+        ran_discovery = True
+        if passes:
+            ran_discovery = discovery_due or passes % DISCOVERY_EVERY_N_PASSES == 0
+            cmd = fetch_command()
+            if cmd and cmd.get("stop"):
+                reason = "stopped"
+                print("stop requested from the AI Center — ending the run")
+                break
+            # every 5th boundary: the site's stored urls and rejection
+            # memory are re-read (the key pool is built once, at the start)
+            # so a long marathon sees what it shipped.
+            if passes % 5 == 0:
+                fresh = fetch_config()
+                if fresh:
+                    known_urls.update(fresh.get("known_urls") or [])
+                    rejected_hashes.update(fresh.get("rejected_urls") or [])
+        remaining = max(60, MARATHON_MAX_S - (time.time() - started))
+        limits = {
+            "enrich_limit": MARATHON_ENRICH_LIMIT if marathon else ENRICH_LIMIT,
+            "review_limit": MARATHON_REVIEW_LIMIT if marathon else REVIEW_LIMIT,
+            "page_fetch_limit": MARATHON_PAGE_FETCH_LIMIT if marathon else PAGE_FETCH_LIMIT,
+            "page_fetch_budget_s": MARATHON_PAGE_FETCH_BUDGET_S if marathon else PAGE_FETCH_BUDGET_S,
+            "ai_budget_s": min(MARATHON_PASS_AI_S, remaining) if marathon else AI_BUDGET_S,
+        }
+        # v6.82.0 — the search-discovery feeds (zai websearch, parallel)
+        # cost one AI/search call per query per pass; a marathon reads them
+        # on the first pass, on every DISCOVERY_EVERY_N_PASSESth pass, and
+        # once more right after a quiet pass (see the nothing_new rule).
+        pass_feeds = feeds
+        if marathon and not ran_discovery:
+            pass_feeds = [f for f in feeds if (f.get("type") or "") not in ("websearch", "parallel")]
+        try:
+            tallies = run_pass(pass_feeds, pool, known_urls, rejected_hashes, skip, limits)
+        except Exception as exc:  # noqa: BLE001 — the run card must learn the crash
+            error = f"{type(exc).__name__}: {_redact_urls(exc)[:160]}"
+            reason = "error"
+            print(f"pass {passes + 1} aborted: {error}", file=sys.stderr)
+            break
+        passes += 1
+        for k in totals:
+            totals[k] += tallies[k]
+        failures_all.extend(tallies["failures"])
+        enrich_errors_all += tallies["enrich_errors"]
+        refused_all.extend(tallies["refused_permanent"])
+        for u in tallies["refused_permanent"]:
+            rejected_hashes.add(url_hash(u))
+        for u in tallies["transient"]:
+            streak[u] = streak.get(u, 0) + 1
+            if streak[u] >= STUCK_AFTER_STREAK:
+                skip.add(u)
+        for u in list(streak):
+            if u not in tallies["transient"]:
+                streak.pop(u, None)
+        pending_now = len(tallies["transient"]) + len(tallies["capped"])
+        if marathon:
+            print(f"pass {passes}: {tallies['new_candidates']} new candidate(s), {tallies['shipped']} shipped, "
+                  f"{tallies['duplicates']} duplicates, {tallies['reviewed']} reviewed, {pending_now} pending"
+                  + (f", {len(skip)} stuck" if skip else ""))
+        ship_error = tallies["ship_error"]
+        if ship_error:
+            break
+        if not marathon:
+            reason = "single_pass"
+            break
+        answer = run_report("running", passes)
+        cmd = answer.get("command") if isinstance(answer, dict) else None
+        if isinstance(cmd, dict) and cmd.get("stop"):
+            reason = "stopped"
+            print("stop requested from the AI Center — ending the run")
+            break
+        quiet = tallies["new_candidates"] == 0 and pending_now == 0
+        # "nothing new remains": the structured lanes went quiet, and the
+        # search-discovery lane — asked once more right after — found nothing
+        # either. A quiet structured pass only schedules the discovery lane.
+        if quiet and ran_discovery:
+            reason = "nothing_new"
+            break
+        discovery_due = quiet
+        if pool.exhausted_all() and tallies["shipped"] == 0 and tallies["duplicates"] == 0:
+            reason = "ai_exhausted"
+            break
+        if time.time() - started >= MARATHON_MAX_S:
+            reason = "wall_clock"
+            break
+        if passes >= MARATHON_MAX_PASSES:
+            reason = "max_passes"
+            break
+        time.sleep(MARATHON_PASS_GAP_S)
+
+    if DRY_RUN:
+        print("DRY RUN complete — nothing shipped")
+        return 0
+    if ship_error and reason != "stopped":
+        reason = "error"
+        error = error or f"ship failed (code {ship_error})"
+    run_report("error" if reason == "error" else "done", passes)
+    if ship_error:
+        print(f"ship failed (code {ship_error}) — {totals['shipped']} stored before the failure", file=sys.stderr)
+        return ship_error
+    if reason == "error":
+        # a crashed pass is a failed run: the Actions check must go red
+        # (exit 7 — no earlier code uses it), never a green run that
+        # shipped nothing and said nothing.
+        print(f"pass aborted — failing the run ({error})", file=sys.stderr)
+        return 7
 
     # pool telemetry (best-effort, after the batches so a ship failure
     # still exits with its loud code first). v6.77.0 — the stable refusals
@@ -2306,12 +2600,37 @@ def main() -> int:
     # not re-fetched and re-reviewed every 30 minutes).
     report = pool.report()
     report["polish"]["dead_models"] = sorted(_dead_models)[:8]
-    if any(s.get("calls") for s in report["providers"].values()) or report["polish"]["calls"] or report["enrich"]["calls"] or report["review"]["calls"]:
-        post_pool_report(report, refused_permanent)
+    if any(s.get("calls") for s in report["providers"].values()) or report["polish"]["calls"] or report["enrich"]["calls"] or report["review"]["calls"] or refused_all:
+        post_pool_report(report, refused_all)
 
-    print(f"\nDONE: {stored} stored, {duplicates} duplicates, {rejected} rejected, "
-          f"{len(refused_permanent) + refused_transient} below standard "
-          f"({len(refused_permanent)} remembered), {len(failures)} failed sources")
+    if totals["shipped"] == 0 and totals["duplicates"] == 0:
+        # v6.64.15 (external-audit finding 6): enrichment failures were
+        # logged and counted but never entered the exit verdict — a run
+        # whose every discovered job died in the AI lane (with no
+        # source-level exception) answered exit 0 / a green check while
+        # shipping ZERO jobs. Known-url skips stay green (the site already
+        # has those rows); enrichment ERRORS now fail loud with exit 6 —
+        # the lane is idempotent, the next scheduled run re-scans the same
+        # feeds, and a red check here surfaces real loss, not noise.
+        # v6.77.0: an all-refused run is a CLEAN run — the gate did its job
+        # and the next scheduled run re-scans the feeds. Failures and
+        # enrich errors keep their loud codes.
+        if failures_all:
+            return 2
+        if enrich_errors_all:
+            print(f"zero jobs shipped; {enrich_errors_all} enrichment error(s) — failing the run", file=sys.stderr)
+            return 6
+        if totals["refused"]:
+            print("zero admissible jobs — every candidate was refused by the listing standard (clean)")
+        print(f"\nDONE: 0 stored, 0 duplicates, 0 rejected, {totals['refused']} below standard "
+              f"({len(refused_all)} remembered), {len(failures_all)} failed sources"
+              + (f", {passes} pass(es), ended: {reason}" if marathon else ""))
+        return 0
+
+    print(f"\nDONE: {totals['shipped']} stored, {totals['duplicates']} duplicates, {totals['rejected']} rejected, "
+          f"{totals['refused']} below standard "
+          f"({len(refused_all)} remembered), {len(failures_all)} failed sources"
+          + (f", {passes} pass(es) in {int(time.time() - started)}s, ended: {reason}" if marathon else ""))
     return 0
 
 
