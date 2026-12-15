@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-15T01:10:18.131643+00:00",
+  "at": "2026-12-15T02:37:02.046271+00:00",
   "color": "brightgreen",
   "d1_to_sb": {
     "done": true,
@@ -8,7 +8,7 @@
     "written": 0
   },
   "dry_run": false,
-  "duration_s": 1.6,
+  "duration_s": 1.38,
   "errors": [],
   "in_sync": true,
   "label": "db sync",
