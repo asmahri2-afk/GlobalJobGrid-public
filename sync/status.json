@@ -1,20 +1,21 @@
 {
-  "at": "2026-12-14T08:26:14.237715+00:00",
-  "color": "yellow",
+  "at": "2026-12-15T01:10:18.131643+00:00",
+  "color": "brightgreen",
   "d1_to_sb": {
-    "fetched": 47,
-    "flagged": 47,
-    "written": 47
+    "done": true,
+    "fetched": 0,
+    "flagged": 0,
+    "written": 0
   },
   "dry_run": false,
-  "duration_s": 3.72,
+  "duration_s": 1.6,
   "errors": [],
-  "in_sync": false,
+  "in_sync": true,
   "label": "db sync",
-  "message": "synced 47",
+  "message": "in sync",
   "ok": true,
-  "rows_read": 141,
-  "rows_written": 94,
+  "rows_read": 0,
+  "rows_written": 0,
   "sb_to_d1": {
     "done": true,
     "fetched": 0,
