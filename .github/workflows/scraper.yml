@@ -293,6 +293,21 @@ jobs:
         # have stayed stale forever). plain always() + the file-existence
         # guard in the script below is the honest shape: a skipped sync
         # prints "no status.json" and exits green.
+        # v6.82.4 — publish on top of the LIVE main, not the trigger
+        # commit. actions/checkout checks out the commit the run was
+        # CREATED at. A run that waited in the concurrency queue (a
+        # scheduled slot behind a backfill marathon) is therefore working
+        # on an older commit than main by the time it publishes: the
+        # predecessor's own status commit has landed since, and so may a
+        # code push. 'git push origin HEAD:main' was then rejected ("fetch
+        # first") and the run ended red although the scrape and both sync
+        # lanes had succeeded (run 49912951093, 2026-12-16 22:29 UTC:
+        # created 21:47 from b6fb085, started 22:24, main already at
+        # 239a131). Only sync/status.json is ever committed, so the honest
+        # shape is: keep this run's verdict, take the live main's tree,
+        # re-apply the verdict, commit, push — and repeat when another
+        # writer lands in between. scripts/test_scraper_publish_v6824.py
+        # runs this very block against a local origin in both situations.
         if: always()
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -305,17 +320,34 @@ jobs:
           git config user.name "db-sync-bot"
           git config user.email "actions@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git add sync/status.json
-          if git diff --cached --quiet; then
-            echo "status unchanged — nothing to commit"
-          elif [ "${GITHUB_REF_NAME:-main}" != "main" ]; then
+          if [ "${GITHUB_REF_NAME:-main}" != "main" ]; then
             # v6.75.0 (round 4) — a manual run from a feature branch must
             # never move main: the runner's checkout is that branch's tree,
             # and 'git push origin HEAD:main' would publish it as main.
             # Report the verdict, drop the commit, keep main untouched.
             echo "not on main (GITHUB_REF_NAME=${GITHUB_REF_NAME}) — status.json NOT pushed"
-            git reset -q HEAD -- sync/status.json
-          else
-            git commit -q -m "db-sync: ${verdict} ($(date -u +%Y-%m-%dT%H:%MZ))"
-            git push origin HEAD:main
+            exit 0
           fi
+          # v6.82.4 — this run's verdict survives the re-sync below.
+          cp sync/status.json "${RUNNER_TEMP:-/tmp}/status.json"
+          sync_main() {
+            git fetch -q --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+            git reset -q --hard refs/remotes/origin/main
+            cp "${RUNNER_TEMP:-/tmp}/status.json" sync/status.json
+            git add sync/status.json
+          }
+          pushed=0
+          for attempt in 1 2 3; do
+            sync_main
+            if git diff --cached --quiet; then
+              echo "status unchanged — nothing to commit"
+              pushed=1; break
+            fi
+            git commit -q -m "db-sync: ${verdict} ($(date -u +%Y-%m-%dT%H:%MZ))"
+            if git push origin HEAD:main; then
+              pushed=1; break
+            fi
+            echo "push attempt ${attempt}/3 rejected — main moved again; re-syncing"
+            sleep 3
+          done
+          [ "${pushed}" = 1 ]
