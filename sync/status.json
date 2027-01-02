@@ -1,26 +1,24 @@
 {
-  "at": "2027-01-01T23:58:16.714095+00:00",
-  "color": "red",
+  "at": "2027-01-02T06:41:16.166737+00:00",
+  "color": "yellow",
   "d1_to_sb": {
-    "fetched": 0,
-    "flagged": 0,
-    "written": 0
+    "fetched": 67,
+    "flagged": 67,
+    "written": 67
   },
   "dry_run": false,
-  "duration_s": 0,
-  "errors": [
-    "d1_query: HTTP 400 [{'code': 7500, 'message': \"Your account has exceeded D1's free tier daily row read limit. Upgrade to a paid plan or wait until tomorrow (midnight UTC) to conti"
-  ],
+  "duration_s": 4.2,
+  "errors": [],
   "in_sync": false,
   "label": "db sync",
-  "message": "failed",
-  "ok": false,
-  "rows_read": 0,
-  "rows_written": 0,
+  "message": "synced 126",
+  "ok": true,
+  "rows_read": 319,
+  "rows_written": 901,
   "sb_to_d1": {
     "fetched": 59,
-    "flagged": 0,
-    "written": 0
+    "flagged": 59,
+    "written": 59
   },
   "schemaVersion": 1
 }
